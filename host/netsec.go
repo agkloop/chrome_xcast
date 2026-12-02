@@ -191,7 +191,13 @@ func (p *policy) client() *http.Client {
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		DisableCompression:    true, // pass bytes through untouched
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		// Resumption: the connections after the first to a host (a seek in a
+		// file over HTTP/1.1 opens a new one) skip most of the handshake.
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: tls.NewLRUClientSessionCache(16)},
+		// A connection that died without a word (Wi-Fi roam, NAT timeout) is
+		// noticed and replaced. Without this, HTTP/2 keeps sending request
+		// after request into it, each failing after ResponseHeaderTimeout.
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second},
 	}
 	return &http.Client{
 		Transport: tr,

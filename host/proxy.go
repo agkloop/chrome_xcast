@@ -86,6 +86,33 @@ type session struct {
 	fileType string
 	ctx      context.Context // cancelled at revocation: stops background fetches
 	cancel   context.CancelFunc
+
+	seedMu sync.Mutex
+	seeds  map[string]seed // manifests the probe read, each handed out once
+}
+
+func (s *session) seed(list []seed) {
+	s.seedMu.Lock()
+	defer s.seedMu.Unlock()
+	s.seeds = make(map[string]seed, len(list))
+	for _, sd := range list {
+		s.seeds[sd.url] = sd
+	}
+}
+
+// takeSeed hands out a manifest the probe read: once, and only while fresh.
+func (s *session) takeSeed(target string) *seed {
+	s.seedMu.Lock()
+	defer s.seedMu.Unlock()
+	sd, ok := s.seeds[target]
+	if !ok {
+		return nil
+	}
+	delete(s.seeds, target)
+	if time.Since(sd.at) > seedTTL {
+		return nil
+	}
+	return &sd
 }
 
 func (s *session) close() {
@@ -484,6 +511,16 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, targ
 	// A manifest never comes out of the read-ahead store either, which holds
 	// bytes as the site sent them.
 	plain := r.Method == http.MethodGet && hdr.Get("Range") == "" && !manifest
+	if manifest && r.Method == http.MethodGet {
+		// What the probe read a moment ago, through the same rewriter.
+		if sd := s.takeSeed(target); sd != nil {
+			if s.m != nil {
+				s.m.requests.Add(1)
+			}
+			serveRewritten(w, bytes.NewReader(sd.body), p.rewriter(s, target, sd.final, !sd.dash))
+			return
+		}
+	}
 	if plain {
 		if it := s.pf.take(r.Context(), target); it != nil {
 			s.pf.kick(s, target)
@@ -567,16 +604,9 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, targ
 			http.Error(w, "manifest not relayable", http.StatusBadGateway)
 			return
 		}
-		file := func(u *url.URL) string { return p.fileURL(s, u.String()) }
-		list := func(u *url.URL) string { return p.listURL(s, u.String()) }
+		// A manifest token whose answer says nothing: decided by the whole body.
 		serveRewritten(w, body, func(b []byte) ([]byte, string) {
-			// A manifest token whose answer says nothing: decided by the whole body.
-			if hls || (!dash && startsHLS(b)) {
-				out, segments := rewriteHLS(b, final, s.private, file, list)
-				s.pf.learn(target, segments)
-				return out, "application/vnd.apple.mpegurl"
-			}
-			return rewriteMPD(b, final, s.private, file, func(u *url.URL) (string, bool) { return p.dirURL(s, u) }), ctDASH
+			return p.rewriter(s, target, final, hls || (!dash && startsHLS(b)))(b)
 		})
 		return
 	}
@@ -625,6 +655,22 @@ func (i *idleReader) Read(p []byte) (int, error) {
 	n, err := i.r.Read(p)
 	i.t.Stop()
 	return n, err
+}
+
+// rewriter is how a manifest fetched from final for target is made safe to
+// hand to the TV: as an HLS playlist, or else as a DASH manifest.
+func (p *proxy) rewriter(s *session, target string, final *url.URL, hls bool) func([]byte) ([]byte, string) {
+	file := func(u *url.URL) string { return p.fileURL(s, u.String()) }
+	if hls {
+		return func(b []byte) ([]byte, string) {
+			out, segments := rewriteHLS(b, final, s.private, file, func(u *url.URL) string { return p.listURL(s, u.String()) })
+			s.pf.learn(target, segments)
+			return out, "application/vnd.apple.mpegurl"
+		}
+	}
+	return func(b []byte) ([]byte, string) {
+		return rewriteMPD(b, final, s.private, file, func(u *url.URL) (string, bool) { return p.dirURL(s, u) }), ctDASH
+	}
 }
 
 // startsHLS reports a body that begins the way an HLS playlist has to.

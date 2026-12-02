@@ -396,6 +396,7 @@ func (h *host) plan(ctx context.Context, devIP netip.Addr, up *upstream, u *url.
 		return nil, err
 	}
 	s.private = m.Mode == "proxy"
+	s.seed(r.info.seeds)
 	if r.info.kind == "dash" {
 		// Said here, where the popup can show it. The rewriter refuses the same
 		// thing later, for a manifest reached through a redirect.

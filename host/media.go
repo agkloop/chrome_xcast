@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 )
 
 const (
@@ -237,6 +238,32 @@ type mediaInfo struct {
 	kind, contentType string
 	live, fmp4        bool
 	corsOK            bool // a receiver could fetch this without our proxy
+	seeds             []seed
+}
+
+// seed is a manifest the browser-like probe has already read. The relay
+// answers the TV's first request for it from here, through the same rewriter,
+// instead of asking the site a second time: one round trip less for the
+// master playlist and one for the variant, before the first picture.
+type seed struct {
+	url   string   // as asked
+	final *url.URL // after redirects: the base for its references
+	body  []byte
+	at    time.Time
+	dash  bool
+}
+
+const (
+	seedTTL = 30 * time.Second // the TV asks within seconds; later, the site is asked again
+	seedMax = 2 << 20
+)
+
+// keep remembers a manifest for the relay, unless it is one that has to be
+// fresh, too large to be worth holding, or not a plain answer.
+func (info *mediaInfo) keep(raw string, resp *http.Response, body []byte, dash, creds bool) {
+	if creds && resp.StatusCode == http.StatusOK && len(body) <= seedMax {
+		info.seeds = append(info.seeds, seed{url: raw, final: resp.Request.URL, body: body, at: time.Now(), dash: dash})
+	}
 }
 
 // inspect fetches only what it needs (manifest text, or a 1-byte range for
@@ -281,6 +308,15 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 	switch info.kind {
 	case "file":
 		info.corsOK = true // progressive media needs no CORS on the receiver
+	case "dash":
+		// Read to the end: the relay answers the TV from it, and over HTTP/1.1
+		// the connection goes back to the pool instead of being thrown away.
+		// Not a live manifest, which has to be fresh.
+		if creds {
+			if body, err := io.ReadAll(br); err == nil && !bytes.Contains(body, []byte("dynamic")) {
+				info.keep(raw, resp, body, true, creds)
+			}
+		}
 	case "hls":
 		body, err := io.ReadAll(br)
 		if err != nil || len(body) > maxManifest {
@@ -288,6 +324,9 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 		}
 		variant, fmp4, live := scanHLS(body, resp.Request.URL)
 		info.fmp4, info.live = fmp4, live
+		if variant != nil || !live { // a live media playlist has to be fresh
+			info.keep(raw, resp, body, false, creds)
+		}
 		if variant != nil && depth == 0 {
 			vi, err := up.inspect(ctx, variant.String(), ctHLS, creds, 1)
 			switch {
@@ -298,6 +337,7 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 			default:
 				info.fmp4, info.live = vi.fmp4, vi.live
 				info.corsOK = info.corsOK && vi.corsOK
+				info.seeds = append(info.seeds, vi.seeds...)
 			}
 		}
 	}
