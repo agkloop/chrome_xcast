@@ -41,6 +41,8 @@ import (
 //   - only media comes back: pages and data (HTML, JSON, scripts, plain XML)
 //     and the bodies of upstream errors are never handed out, so a grant that
 //     covers more than the video cannot be used to read the site
+//   - what the player reads as a manifest (an HLS playlist, a DASH manifest)
+//     is handed out rewritten, every address in it a token, or not at all
 //   - a file from this computer is served only by the command line (xcast
 //     <file>), never for the extension: one file per session, the one the user
 //     named, under a token like any other
@@ -319,10 +321,20 @@ func (p *proxy) dirURL(s *session, u *url.URL) (string, bool) {
 	return p.base + "/" + s.id + "/p/" + s.seal('p', u.Scheme+"://"+u.Host+dir) + "/", true
 }
 
-// entryURL is what the TV is told to play: always a single-file token, DASH
+// listURL grants one upstream URL that the player will read as a manifest: an
+// HLS playlist or a DASH manifest. The answer to such a token is rewritten or
+// refused, whatever the site says it is (see forward).
+func (p *proxy) listURL(s *session, target string) string {
+	return p.base + "/" + s.id + "/m/" + s.seal('m', target) + "/" + hintName(target)
+}
+
+// entryURL is what the TV is told to play: always a single-URL token, DASH
 // included (its relative references resolve through the base that rewriteMPD
-// puts into the manifest).
-func (p *proxy) entryURL(s *session, u *url.URL) string {
+// puts into the manifest). manifest says the TV is told this is HLS or DASH.
+func (p *proxy) entryURL(s *session, u *url.URL, manifest bool) string {
+	if manifest {
+		return p.listURL(s, u.String())
+	}
 	return p.fileURL(s, u.String())
 }
 
@@ -342,7 +354,7 @@ func (s *session) resolve(r *http.Request) (string, bool) {
 		return "", false
 	}
 	kind := parts[1]
-	if kind != "u" && kind != "p" && kind != "f" {
+	if kind != "u" && kind != "m" && kind != "p" && kind != "f" {
 		return "", false
 	}
 	target, ok := s.open(kind[0], parts[2])
@@ -352,7 +364,7 @@ func (s *session) resolve(r *http.Request) (string, bool) {
 	if kind == "f" {
 		return target, s.file != "" && target == s.file
 	}
-	if kind == "u" {
+	if kind == "u" || kind == "m" {
 		return target, true
 	}
 	rest := parts[3]
@@ -384,7 +396,8 @@ func dirOf(p string) string {
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var s *session
-	if parts := splitPath(r); len(parts) == 4 {
+	parts := splitPath(r)
+	if len(parts) == 4 {
 		s = p.lookup(parts[0])
 	}
 	ra, err := netip.ParseAddrPort(r.RemoteAddr)
@@ -433,7 +446,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	p.forward(w, r, s, target)
+	p.forward(w, r, s, target, parts[1] == "m")
 }
 
 // serveFile answers the TV from the session's local file, with Range support
@@ -458,14 +471,19 @@ func (p *proxy) serveFile(w http.ResponseWriter, r *http.Request, s *session) {
 	http.ServeContent(w, r, "", st.ModTime(), f)
 }
 
-func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, target string) {
+// forward answers the TV from upstream. manifest says the token is one the
+// player reads as a playlist or manifest (listURL).
+func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, target string, manifest bool) {
 	hdr := http.Header{}
 	for _, k := range [...]string{"Range", "If-Range", "Accept"} {
-		if v := r.Header.Get(k); v != "" {
+		// A manifest is always asked for whole: a part of one cannot be rewritten.
+		if v := r.Header.Get(k); v != "" && (k == "Accept" || !manifest) {
 			hdr.Set(k, v)
 		}
 	}
-	plain := r.Method == http.MethodGet && hdr.Get("Range") == ""
+	// A manifest never comes out of the read-ahead store either, which holds
+	// bytes as the site sent them.
+	plain := r.Method == http.MethodGet && hdr.Get("Range") == "" && !manifest
 	if plain {
 		if it := s.pf.take(r.Context(), target); it != nil {
 			s.pf.kick(s, target)
@@ -535,23 +553,32 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, targ
 		head, _ = body.Peek(512)
 	}
 	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if resp.StatusCode == http.StatusOK && r.Method == http.MethodGet {
-		final := resp.Request.URL
-		file := func(u *url.URL) string { return p.fileURL(s, u.String()) }
-		switch {
-		case strings.Contains(mt, "mpegurl") || bytes.HasPrefix(bytes.TrimLeft(head, "\ufeff \t\r\n"), []byte("#EXTM3U")):
-			serveRewritten(w, body, "application/vnd.apple.mpegurl", func(b []byte) []byte {
-				out, segments := rewriteHLS(b, final, file)
-				s.pf.learn(target, segments)
-				return out
-			})
-			return
-		case strings.Contains(mt, "dash+xml") || strings.HasSuffix(strings.ToLower(final.Path), ".mpd") || bytes.Contains(head, []byte("<MPD")):
-			serveRewritten(w, body, ctDASH, func(b []byte) []byte {
-				return rewriteMPD(b, final, s.private, file, func(u *url.URL) (string, bool) { return p.dirURL(s, u) })
-			})
+	final := resp.Request.URL
+	hls, dash := sniffManifest(mt, head, final)
+	if r.Method == http.MethodGet && (manifest || hls || dash) {
+		// Rewritten, or not handed out: as the site sent it, a manifest would
+		// send the TV to the addresses in it. Only a whole one can be rewritten,
+		// so an answer that claims to be something else (203, a part) is refused
+		// rather than passed along.
+		if resp.StatusCode != http.StatusOK {
+			if s.m != nil {
+				s.m.errors.Add(1)
+			}
+			http.Error(w, "manifest not relayable", http.StatusBadGateway)
 			return
 		}
+		file := func(u *url.URL) string { return p.fileURL(s, u.String()) }
+		list := func(u *url.URL) string { return p.listURL(s, u.String()) }
+		serveRewritten(w, body, func(b []byte) ([]byte, string) {
+			// A manifest token whose answer says nothing: decided by the whole body.
+			if hls || (!dash && startsHLS(b)) {
+				out, segments := rewriteHLS(b, final, s.private, file, list)
+				s.pf.learn(target, segments)
+				return out, "application/vnd.apple.mpegurl"
+			}
+			return rewriteMPD(b, final, s.private, file, func(u *url.URL) (string, bool) { return p.dirURL(s, u) }), ctDASH
+		})
+		return
 	}
 	if isDocument(mt, head) {
 		if s.m != nil {
@@ -600,13 +627,26 @@ func (i *idleReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func serveRewritten(w http.ResponseWriter, body io.Reader, ct string, fn func([]byte) []byte) {
+// startsHLS reports a body that begins the way an HLS playlist has to.
+func startsHLS(b []byte) bool {
+	return bytes.HasPrefix(bytes.TrimLeft(b, "\ufeff \t\r\n\v\f"), []byte("#EXTM3U"))
+}
+
+// sniffManifest reports an answer that says, or looks like, an HLS playlist
+// or a DASH manifest. head is the start of the body, final the URL it came from.
+func sniffManifest(mt string, head []byte, final *url.URL) (hls, dash bool) {
+	hls = strings.Contains(mt, "mpegurl") || startsHLS(head)
+	dash = strings.Contains(mt, "dash+xml") || strings.HasSuffix(strings.ToLower(final.Path), ".mpd") || bytes.Contains(head, []byte("<MPD"))
+	return hls, dash
+}
+
+func serveRewritten(w http.ResponseWriter, body io.Reader, fn func([]byte) (out []byte, contentType string)) {
 	b, err := io.ReadAll(io.LimitReader(body, maxManifest+1))
 	if err != nil || len(b) > maxManifest {
 		http.Error(w, "manifest unreadable", http.StatusBadGateway)
 		return
 	}
-	out := fn(b)
+	out, ct := fn(b)
 	if out == nil {
 		http.Error(w, "manifest not relayable", http.StatusBadGateway)
 		return
@@ -619,54 +659,166 @@ func serveRewritten(w http.ResponseWriter, body io.Reader, ct string, fn func([]
 	_, _ = w.Write(out)
 }
 
-var uriAttr = regexp.MustCompile(`URI="([^"]*)"`)
+// One attribute of an HLS tag: NAME="value" or NAME=value.
+var hlsAttr = regexp.MustCompile(`([A-Za-z0-9_-]+)=("[^"]*"|[^",]*)`)
+
+// eachLine calls fn with every line of b, without its line break and without
+// copying: a manifest of nothing but line breaks costs no memory.
+func eachLine(b []byte, fn func(line []byte) bool) {
+	for pos := 0; pos <= len(b); {
+		line := b[pos:]
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line = line[:i]
+		}
+		pos += len(line) + 1
+		if !fn(line) {
+			return
+		}
+	}
+}
+
+// refURL resolves a reference found in a manifest to the http(s) URL it means,
+// or nil. bad reports a reference Go cannot parse, which says nothing about
+// what a player makes of it (see netRef).
+func refURL(base *url.URL, ref string) (u *url.URL, bad bool) {
+	r, err := url.Parse(ref)
+	if err != nil {
+		return nil, true
+	}
+	u = base.ResolveReference(r)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, false
+	}
+	u.Fragment = ""
+	return u, false
+}
+
+// netRef reports a reference that a browser's URL parser, which the TV's
+// player uses and which forgives more than Go's, can take to another host: it
+// drops tabs and line breaks, reads "\" as "/", and needs no "//" after
+// "https:". A reference like that which was not turned into a token would
+// send the TV to the site itself.
+func netRef(ref string) bool {
+	ref = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, ref)
+	ref = strings.TrimLeftFunc(ref, func(r rune) bool { return r <= ' ' })
+	slash := func(c byte) bool { return c == '/' || c == '\\' }
+	if len(ref) >= 2 && slash(ref[0]) && slash(ref[1]) {
+		return true
+	}
+	low := strings.ToLower(ref[:min(len(ref), 6)])
+	return strings.HasPrefix(low, "http:") || strings.HasPrefix(low, "https:")
+}
 
 // rewriteHLS points every URI in a playlist (segments, variants, keys, init
-// maps, renditions) back through the proxy. Non-http URIs (data:, skd:) stay.
-// For media playlists it also returns the upstream segment URLs in order.
-func rewriteHLS(src []byte, base *url.URL, proxied func(*url.URL) string) (out []byte, segments []string) {
+// maps, renditions) back through the proxy: file grants one URL, list one that
+// the player will read as a playlist again (the variants and renditions of a
+// master playlist). Non-http URIs (data:, skd:) stay. For media playlists it
+// also returns the upstream segment URLs in order.
+//
+// A URI that Go cannot parse stays as it is. With strict (Private relay) the
+// playlist is refused instead (nil) when a player could still follow that URI
+// to another host, and attributes that are not called URI but hold an address
+// (X-ASSET-LIST) are rewritten too.
+func rewriteHLS(src []byte, base *url.URL, strict bool, file, list func(*url.URL) string) (out []byte, segments []string) {
 	master := bytes.Contains(src, []byte("#EXT-X-STREAM-INF"))
-	lines := strings.Split(string(src), "\n")
+	var b bytes.Buffer
+	b.Grow(len(src))
 	// Each URI grows into a ~150-byte token: a playlist of millions of tiny
 	// lines must not be able to exhaust memory.
 	uris, size := 0, 0
-	over := func(t string) bool {
+	failed := false
+	grant := func(u *url.URL, asList bool) string {
+		t := ""
+		if asList {
+			t = list(u)
+		} else {
+			t = file(u)
+		}
 		uris++
 		size += len(t)
-		return uris > maxManifestURIs || size > maxRewritten
+		failed = failed || uris > maxManifestURIs || size > maxRewritten
+		return t
 	}
-	for i, line := range lines {
-		t := strings.TrimRight(line, "\r")
-		switch {
-		case t == "":
-		case strings.HasPrefix(t, "#"):
-			t = uriAttr.ReplaceAllStringFunc(t, func(m string) string {
-				if u := resolveHTTP(base, m[5:len(m)-1]); u != nil {
-					t := proxied(u)
-					if over(t) {
-						return m
-					}
-					return `URI="` + t + `"`
+	tag := func(t string) string {
+		lists := strings.HasPrefix(t, "#EXT-X-MEDIA:") || strings.HasPrefix(t, "#EXT-X-I-FRAME-STREAM-INF:")
+		var o strings.Builder
+		last := 0
+		for _, m := range hlsAttr.FindAllStringSubmatchIndex(t, -1) {
+			name, val := t[m[2]:m[3]], t[m[4]:m[5]]
+			uri := strings.HasSuffix(name, "URI")
+			switch {
+			case strings.HasPrefix(val, `"`):
+				val = val[1 : len(val)-1]
+			case val == "" && m[1] < len(t) && t[m[1]] == '"':
+				// A quote that is never closed. A forgiving parser may read on
+				// to the end of the line.
+				if rest := t[m[1]+1:]; strict && (uri || netRef(rest)) {
+					failed = true
 				}
-				return m
-			})
+				continue
+			}
+			if !uri && !(strict && netRef(val)) {
+				continue
+			}
+			u, bad := refURL(base, strings.TrimSpace(val))
+			switch {
+			case u != nil:
+				o.WriteString(t[last:m[4]])
+				o.WriteString(`"` + grant(u, lists && name == "URI") + `"`)
+				last = m[5]
+			case bad && strict && netRef(val):
+				failed = true
+			}
+		}
+		if last == 0 {
+			return t
+		}
+		o.WriteString(t[last:])
+		return o.String()
+	}
+	first := true
+	eachLine(src, func(line []byte) bool {
+		if !first {
+			b.WriteByte('\n')
+		}
+		first = false
+		line = bytes.TrimRight(line, "\r")
+		switch {
+		case len(line) == 0:
+		case line[0] == '#':
+			if bytes.IndexByte(line, '=') < 0 {
+				b.Write(line)
+			} else {
+				b.WriteString(tag(string(line)))
+			}
 		default:
-			if u := resolveHTTP(base, strings.TrimSpace(t)); u != nil {
+			ref := strings.TrimSpace(string(line))
+			u, bad := refURL(base, ref)
+			switch {
+			case ref == "":
+				b.Write(line)
+			case u != nil:
 				if !master {
 					segments = append(segments, u.String())
 				}
-				t = proxied(u)
-				if over(t) {
-					return nil, nil
-				}
+				b.WriteString(grant(u, master))
+			case bad && strict && netRef(ref):
+				failed = true
+			default:
+				b.Write(line)
 			}
 		}
-		lines[i] = t
-	}
-	if uris > maxManifestURIs || size > maxRewritten {
+		return !failed
+	})
+	if failed {
 		return nil, nil
 	}
-	return []byte(strings.Join(lines, "\n")), segments
+	return b.Bytes(), segments
 }
 
 // isDocument reports a response that is a page or data rather than media.
@@ -701,9 +853,15 @@ var mpdURLAttr = map[string]bool{"media": true, "initialization": true, "index":
 //     manifest from the URL it already has, which is the relay
 //
 // base is the manifest's own (final) URL. It returns nil for a manifest it
-// cannot make safe: malformed XML, a directory grant that is refused, or, with
-// strict (Private relay), a remote element (xlink:href), which would be
-// fetched from the site and spliced in unseen.
+// cannot make safe: malformed XML, a document that is not an MPD, or a
+// directory grant that is refused. With strict (Private relay) also for
+//   - a remote element (xlink:href), which would be fetched and spliced in
+//     unseen
+//   - an address that Go and the TV's player read differently (see netRef), in
+//     an attribute, a BaseURL or a Representation id that a template can put
+//     at the start of one
+//
+// and licence server addresses (Laurl) are dropped: the TV would post to them.
 func rewriteMPD(src []byte, base *url.URL, strict bool, file func(*url.URL) string, dir func(*url.URL) (string, bool)) []byte {
 	var out bytes.Buffer
 	grants := 0
@@ -721,12 +879,16 @@ func rewriteMPD(src []byte, base *url.URL, strict bool, file func(*url.URL) stri
 		return g
 	}
 	// absolute resolves ref if it names a host (http, https or "//host/..").
+	// What it leaves alone stays in the manifest as it is, relative to the
+	// base, which is the relay.
 	absolute := func(ref string) *url.URL {
-		r, err := url.Parse(strings.TrimSpace(ref))
+		ref = strings.TrimSpace(ref)
+		r, err := url.Parse(ref)
 		if err != nil || (r.Scheme == "" && r.Host == "") {
+			failed = failed || (strict && netRef(ref))
 			return nil
 		}
-		return resolveHTTP(base, strings.TrimSpace(ref))
+		return resolveHTTP(base, ref)
 	}
 	// A base that ends in a slash is a directory. One that names a media file
 	// is that file (on-demand profile). Anything else only ever serves to
@@ -766,10 +928,13 @@ func rewriteMPD(src []byte, base *url.URL, strict bool, file func(*url.URL) stri
 			}
 			open = append(open, t.Name.Space+":"+t.Name.Local)
 			depth, name := len(open), t.Name.Local
+			if depth == 1 && name != "MPD" {
+				return nil
+			}
 			if dropping > 0 {
 				continue
 			}
-			if name == "Location" || name == "PatchLocation" {
+			if name == "Location" || name == "PatchLocation" || (strict && strings.EqualFold(name, "Laurl")) {
 				dropping = depth
 				continue
 			}
@@ -784,10 +949,15 @@ func rewriteMPD(src []byte, base *url.URL, strict bool, file func(*url.URL) stri
 			changed := false
 			for i, a := range t.Attr {
 				switch {
-				case a.Name.Local == "href" && a.Name.Space != "" && absolute(a.Value) != nil:
-					if strict {
+				case a.Name.Local == "href" && a.Name.Space != "":
+					// Relative ones too: what comes back through the relay is
+					// spliced in just the same.
+					if strict && strings.TrimSpace(a.Value) != "urn:mpeg:dash:resolve-to-zero:2013" {
 						return nil
 					}
+				case name == "Representation" && a.Name.Local == "id":
+					// $RepresentationID$ at the start of a template.
+					failed = failed || (strict && netRef(a.Value))
 				case mpdURLAttr[a.Name.Local] || (name == "UTCTiming" && a.Name.Local == "value"):
 					v := strings.TrimSpace(a.Value)
 					rest := ""
@@ -798,6 +968,8 @@ func rewriteMPD(src []byte, base *url.URL, strict bool, file func(*url.URL) stri
 					if u := absolute(v); u != nil {
 						t.Attr[i].Value = grant(u, rest != "") + rest
 						changed = true
+					} else if strict && netRef(a.Value) {
+						failed = true // "\\host\$Number$": nothing before the placeholder to grant
 					}
 				}
 			}
@@ -843,8 +1015,8 @@ func rewriteMPD(src []byte, base *url.URL, strict bool, file func(*url.URL) stri
 			return nil
 		}
 	}
-	if failed || len(open) != 0 {
-		return nil
+	if failed || len(open) != 0 || !based {
+		return nil // based: an MPD with nothing in it has nothing to play either
 	}
 	return out.Bytes()
 }

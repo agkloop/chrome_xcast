@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -58,6 +59,67 @@ func isPublic(ip netip.Addr) bool {
 	return true
 }
 
+// ifaceAddrs lists this computer's addresses (a stub in tests).
+var ifaceAddrs = net.InterfaceAddrs
+
+// nearby knows this computer's own addresses and the IPv6 networks it is
+// attached to. With IPv6, the devices at home have public addresses, and so
+// may this computer; "public" then says nothing about who can reach them. The
+// router's firewall keeps the internet out, but the helper is already inside.
+// So these are treated like any other address on the local network.
+type nearby struct {
+	mu    sync.Mutex
+	at    time.Time
+	read  bool
+	own   map[netip.Addr]bool
+	links []netip.Prefix
+}
+
+var here nearby
+
+func (n *nearby) has(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.read || time.Since(n.at) > 10*time.Second { // networks come and go
+		n.own, n.links, n.at, n.read = map[netip.Addr]bool{}, nil, time.Now(), true
+		addrs, _ := ifaceAddrs()
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipn.IP)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			n.own[addr] = true
+			// A home network is a /64. Nothing wider than a whole site's
+			// prefix: a tunnel that claims half the internet is not "nearby".
+			if ones, bits := ipn.Mask.Size(); addr.Is6() && bits == 128 && ones >= 48 && ones < 128 && isPublic(addr) {
+				n.links = append(n.links, netip.PrefixFrom(addr, ones).Masked())
+			}
+		}
+	}
+	if n.own[ip] {
+		return true
+	}
+	for _, l := range n.links {
+		if l.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// forget makes the next question read the addresses again.
+func (n *nearby) forget() {
+	n.mu.Lock()
+	n.read = false
+	n.mu.Unlock()
+}
+
 // isLAN reports whether ip can be a Cast device on the local network.
 func isLAN(ip netip.Addr) bool {
 	ip = ip.Unmap()
@@ -65,9 +127,11 @@ func isLAN(ip netip.Addr) bool {
 }
 
 // policy decides which IPs the upstream client may connect to. Public
-// addresses are always fine. An RFC 1918 / ULA address is allowed only when
-// the user's chosen stream itself lives there (e.g. a NAS) and the user
-// confirmed that. Loopback, link-local and metadata addresses are never
+// addresses are fine, unless they are this computer's own or on an IPv6
+// network it is attached to (see nearby). Such an address, or an RFC 1918 /
+// ULA one, is allowed only when the user's chosen stream itself lives there
+// (e.g. a NAS) and the user confirmed that. Loopback, link-local and metadata
+// addresses are never
 // allowed, so neither a hostile page nor a playlist can steer the helper at
 // services on this machine or at your router.
 type policy struct {
@@ -81,7 +145,7 @@ func newPolicy(ctx context.Context, host string, allowLocal bool) *policy {
 	defer cancel()
 	ips, _ := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	for _, ip := range ips {
-		if ip = ip.Unmap(); ip.Zone() == "" && ip.IsPrivate() {
+		if ip = ip.Unmap(); ip.Zone() == "" && (ip.IsPrivate() || (isPublic(ip) && here.has(ip))) {
 			p.local = true
 			// Exactly one: a name answering with twenty LAN addresses gets one.
 			if allowLocal && len(p.allowed) == 0 {
@@ -97,7 +161,7 @@ func (p *policy) permit(ip netip.Addr) bool {
 		return false
 	}
 	ip = ip.Unmap()
-	return isPublic(ip) || p.allowed[ip]
+	return (isPublic(ip) && !here.has(ip)) || p.allowed[ip]
 }
 
 // client returns an HTTP client whose every connection (including redirects

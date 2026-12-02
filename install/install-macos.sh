@@ -22,9 +22,10 @@ NMH="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
 ORIGIN="chrome-extension://$EXT_ID/"
 TOOLCHAIN=$(awk '$1 == "toolchain" { print $2 }' "$ROOT/host/go.mod")
 
-# These paths end up inside JSON and a sandbox profile parameter.
+# These paths end up inside JSON, a sandbox profile parameter and two shell
+# scripts written below, between double quotes.
 case "$DEST$NMH" in
-  *\"* | *\\* | *'
+  *\"* | *\\* | *\$* | *\`* | *'
 '*) echo "Unsupported character in home directory path." >&2; exit 1 ;;
 esac
 

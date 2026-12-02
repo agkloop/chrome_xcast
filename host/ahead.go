@@ -34,11 +34,18 @@ func relayBody(w io.Writer, body io.Reader, stop func()) {
 		copyAhead(w, body, stop)
 	default:
 		bp := chunkPool.Get().(*[]byte)
-		defer chunkPool.Put(bp)
+		defer putChunk(bp)
 		// Hides body's WriteTo, which would copy in the body's own small pieces.
-		_, _ = io.CopyBuffer(w, struct{ io.Reader }{body}, *bp)
+		_, _ = io.CopyBuffer(w, struct{ io.Reader }{body}, (*bp)[:cap(*bp)])
 		stop()
 	}
+}
+
+// putChunk gives a chunk back at its full length, whatever it last held: the
+// next user may take its length for its size.
+func putChunk(bp *[]byte) {
+	*bp = (*bp)[:cap(*bp)]
+	chunkPool.Put(bp)
 }
 
 type aheadQueue struct {
@@ -66,7 +73,7 @@ func copyAhead(w io.Writer, r io.Reader, stop func()) {
 		q.cond.Broadcast()
 		q.mu.Unlock()
 		for _, bp := range left {
-			chunkPool.Put(bp)
+			putChunk(bp)
 		}
 		stop()
 		<-reader // body is never read after relayBody returns
@@ -85,8 +92,7 @@ func copyAhead(w io.Writer, r io.Reader, stop func()) {
 		q.mu.Unlock()
 
 		_, err := w.Write(*bp)
-		*bp = (*bp)[:cap(*bp)]
-		chunkPool.Put(bp)
+		putChunk(bp)
 		q.mu.Lock()
 		q.size -= aheadChunk
 		q.cond.Broadcast()
@@ -123,8 +129,7 @@ func (q *aheadQueue) fill(r io.Reader) {
 		q.mu.Lock()
 		if q.gone {
 			q.mu.Unlock()
-			*cur = (*cur)[:cap(*cur)]
-			chunkPool.Put(cur)
+			putChunk(cur)
 			return
 		}
 		if len(*cur) > 0 && (len(*cur) == cap(*cur) || len(q.chunks) == 0 || err != nil) {
@@ -134,8 +139,7 @@ func (q *aheadQueue) fill(r io.Reader) {
 		if err != nil {
 			if cur != nil { // empty: give its room back
 				q.size -= aheadChunk
-				*cur = (*cur)[:cap(*cur)]
-				chunkPool.Put(cur)
+				putChunk(cur)
 			}
 			q.err = err
 		}
