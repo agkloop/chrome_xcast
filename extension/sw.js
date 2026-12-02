@@ -28,7 +28,7 @@ function connect() {
   port.onMessage.addListener(onHostMessage);
   port.onDisconnect.addListener(() => {
     const err = chrome.runtime.lastError?.message || 'Helper stopped';
-    const reason = /not found|forbidden/i.test(err) ? 'Helper not installed. Run install/install-macos.sh' : err;
+    const reason = /not found|forbidden/i.test(err) ? 'Helper not installed. Run ./install.sh' : err;
     reset(reason);
     notify({ type: 'disconnected', reason });
   });

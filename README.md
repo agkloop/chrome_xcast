@@ -72,7 +72,7 @@ Use Cast tab for Netflix and friends, for pages that are not a video, or where n
 **Finding the video**
 - Reads `<video>` elements (also inside open shadow roots) and the page's resource timing entries, so players that only expose `blob:` URLs are found by their manifest.
 - HLS (`.m3u8`), DASH (`.mpd`) and files (`.mp4`, `.m4v`, `.webm`, `.mov`), recognised by path or response type, never by query string.
-- Keeps looking for about 30 seconds while the popup is open, because many players fetch the stream only once you press play.
+- Keeps looking for about 30 seconds while the popup is open, because many players fetch the stream only once you press play. Once something is listed, the list is still refreshed for a minute (the real video often starts after an advert's) without disturbing your choice.
 - Players embedded from another site: asks for that one site, or never asks again with **Automatic on all sites**.
 - Knows where it cannot help: on sites with their own Cast button and on DRM services it says what to use instead.
 
@@ -86,11 +86,13 @@ Use Cast tab for Netflix and friends, for pages that are not a video, or where n
 - While the TV reads from this computer (relay, or a file from the command line), the computer does not go to idle sleep, until 30 minutes into a pause. The display may still sleep.
 
 **The remote**
-- TV name, a state pill (playing, paused, buffering; relayed or direct), a progress bar that seeks on click and with the arrow keys, back 10 s, play/pause, forward 30 s, stop, volume.
+- TV name, a state pill (playing, paused, buffering; relayed or direct), a progress bar you click or drag (with the time under the pointer), back 10 s, play/pause, forward 30 s, stop, volume.
+- It answers at once: a click shows its effect immediately and the TV's report follows. Dragging the bar or the volume, or holding a key, sends the TV a few commands, not hundreds.
+- Keys: Space or K plays and pauses, Left/Right seek 10 s, Up/Down change the volume; on the progress bar also Page Up/Down (a minute) and Home.
 - **Subtitles and audio tracks** from the stream, picked in the popup.
 - The progress bar keeps moving between the TV's reports, and is right again when you reopen the popup.
 - **Stats for this cast**: relay speed with a one-minute graph, stalls, start time, data relayed, read-ahead hit rate, retries, how quickly the site answers. In memory for the current cast only, never stored.
-- "Cast something else" without stopping what plays.
+- "Cast something else" without stopping what plays. When the video ends, the popup is back at the form.
 - Light and dark, keyboard operable, screen-reader labelled.
 
 **Without the browser**
