@@ -145,8 +145,8 @@ select { flex: 1; min-width: 0; height: 32px; }
 .dot { width: 7px; height: 7px; border: 1.5px solid currentColor; border-radius: 50%; }
 .pill[data-state="playing"] .dot { border-color: var(--ok); background: var(--ok); }
 
-.seek { margin-top: 12px; }
-.progress { position: relative; height: 16px; padding: 6px 0; border-radius: 4px; cursor: pointer; }
+.seek { margin-top: 16px; }
+.progress { position: relative; height: 16px; padding: 6px 0; border-radius: 4px; cursor: pointer; touch-action: none; }
 .progress-track { height: 4px; border-radius: 2px; background: var(--line); }
 .progress-fill { position: relative; width: 0; height: 100%; border-radius: 2px; background: var(--accent); }
 .progress-fill::after {
@@ -159,6 +159,23 @@ select { flex: 1; min-width: 0; height: 32px; }
   margin-top: -5px;
   border-radius: 50%;
   background: var(--accent);
+}
+.progress.scrubbing { cursor: grabbing; }
+.progress.scrubbing .progress-fill { transition: none; }
+.progress.scrubbing .progress-fill::after { width: 14px; height: 14px; margin-top: -7px; right: -7px; }
+/* The time under the pointer, above the bar. */
+.scrub-tip {
+  position: absolute;
+  bottom: 100%;
+  transform: translateX(-50%);
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
 }
 .progress[aria-disabled="true"] { cursor: default; }
 .progress[aria-disabled="true"] .progress-fill::after { display: none; }

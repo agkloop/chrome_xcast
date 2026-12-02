@@ -68,6 +68,7 @@
     <div class="seek">
       <div id="progress" class="progress" role="slider" tabindex="0" aria-label="Playback position" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="--:--" aria-disabled="true">
         <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+        <div id="scrubTip" class="scrub-tip" aria-hidden="true" hidden></div>
       </div>
       <div class="times"><span id="timeNow">--:--</span><span id="timeTotal"></span></div>
     </div>
@@ -77,7 +78,7 @@
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 7l-5 5 5 5M18 7l-5 5 5 5"/></svg>
         <span aria-hidden="true">10</span>
       </button>
-      <button type="button" id="playPause" class="icon-btn play-btn" aria-label="Pause" title="Pause">
+      <button type="button" id="playPause" class="icon-btn play-btn" aria-label="Pause" title="Pause (Space)">
         <svg id="iconPlay" class="icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M8 5v14l11-7z"/></svg>
         <svg id="iconPause" class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="3.5" height="14" rx="1"/><rect x="14" y="5" width="3.5" height="14" rx="1"/></svg>
       </button>
@@ -98,7 +99,7 @@
         </svg>
         <span class="sr-only">Volume</span>
       </label>
-      <input id="volume" type="range" min="0" max="1" step="0.05">
+      <input id="volume" type="range" min="0" max="1" step="0.05" aria-valuetext="50%">
     </div>
 
     <div id="tracks" class="tracks" hidden>

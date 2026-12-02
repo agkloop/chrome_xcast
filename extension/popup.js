@@ -41,8 +41,14 @@ function detect() {
     const area = v.clientWidth * v.clientHeight;
     if (!video || area > video.area) video = { area, currentTime: v.currentTime || 0, duration: v.duration || 0 };
   }
-  // MSE players expose only blob: URLs; the real manifest shows up here.
-  for (const e of performance.getEntriesByType('resource')) add(e.name, 'net', e.contentType || '');
+  // MSE players expose only blob: URLs; the real manifest shows up here. A
+  // busy page has thousands of entries: only the likely ones are parsed (the
+  // exact test, on the parsed path, is still add's).
+  const LIKELY = /\.(m3u8|mpd|mp4|m4v|webm|mov)(?:[?#]|$)/i;
+  for (const e of performance.getEntriesByType('resource')) {
+    const type = e.contentType || '';
+    if (LIKELY.test(e.name) || TYPE.test(type)) add(e.name, 'net', type);
+  }
   // On watched sites watch.js has recorded these since page load (it applied
   // the same path-or-type test, so they are taken as they are).
   for (const url of globalThis.__xcastSeen || []) add(url, 'net', 'video/');
@@ -115,7 +121,8 @@ function showTv() {
 
 function castEnded() {
   state.casting = false;
-  state.media = null;
+  state.media = state.seeking = state.scrub = null;
+  $('progress').classList.remove('scrubbing');
   state.tvName = state.mode = '';
   setView('choose');
   showPlayer();
@@ -167,8 +174,12 @@ async function scan() {
   }
   const unique = new Map();
   all.forEach((s, i) => unique.has(s.url) || unique.set(s.url, { ...s, rank: score(s, i) }));
+  // A later scan (see below) keeps the stream the user chose; until they
+  // choose, the best one found so far is preselected.
+  const chosen = state.userPicked ? state.streams[state.picked]?.url : null;
   state.streams = [...unique.values()].sort((a, b) => b.rank - a.rank).slice(0, 10);
-  state.picked = 0;
+  state.picked = Math.max(state.streams.findIndex((s) => s.url === chosen), 0);
+  if (state.streams[state.picked]?.url !== chosen) state.userPicked = false;
 
   // Nothing found: offer the one grant that can help. A cross-origin player
   // iframe needs access to be scanned at all; otherwise the page may be too
@@ -189,14 +200,28 @@ async function scan() {
   if (state.grant) $('grantSite').textContent = state.grant.text;
   renderStreams(advice || (auto ? 'No video yet. Press play on the page: XCast keeps looking.' : 'No video found. Start playing it, then reopen XCast.'));
   // Many players only fetch the stream once you press play: keep looking for
-  // a while instead of making the user reopen the popup.
+  // a while instead of making the user reopen the popup. Once something is
+  // found the list is still refreshed for a minute, more slowly: the real
+  // video often starts after an advert's.
   clearTimeout(state.rescan);
-  if (!state.streams.length && !advice && (state.rescans = (state.rescans || 0) + 1) <= 20) {
-    state.rescan = setTimeout(() => scan().catch(() => {}), 1500);
-  }
+  if (advice) return;
+  const found = state.streams.length > 0;
+  const count = found ? 'refreshes' : 'rescans';
+  if ((state[count] = (state[count] || 0) + 1) <= 20) state.rescan = setTimeout(rescan, found ? 3000 : 1500);
+}
+
+function rescan() {
+  // Not behind the remote, and not while a cast is being set up.
+  if ($('choose').hidden || state.busy) state.rescan = setTimeout(rescan, 3000);
+  else scan().catch(() => {});
 }
 
 function renderStreams(emptyText) {
+  // Rescans mostly find what is already shown: leave the list (and the focus
+  // inside it) alone then.
+  const key = JSON.stringify([state.streams.map((s) => s.url), emptyText]);
+  if (key === state.streamsKey) return updateCastButton();
+  state.streamsKey = key;
   const ul = $('streams');
   ul.replaceChildren();
   if (!state.streams.length) {
@@ -212,7 +237,10 @@ function renderStreams(emptyText) {
     input.type = 'radio';
     input.name = 'stream';
     input.checked = i === state.picked;
-    input.addEventListener('change', () => (state.picked = i));
+    input.addEventListener('change', () => {
+      state.picked = i;
+      state.userPicked = true;
+    });
     const badge = document.createElement('span');
     badge.className = 'badge';
     badge.textContent = kindOf(s.url);
@@ -235,7 +263,7 @@ function renderDevices() {
   const list = [...state.devices.values()].sort((a, b) => a.name.localeCompare(b.name));
   if (!list.length) {
     const o = document.createElement('option');
-    o.textContent = 'Searching…';
+    o.textContent = state.searched ? 'No TV found' : 'Searching…';
     o.value = '';
     sel.append(o);
   }
@@ -255,7 +283,7 @@ function renderDevices() {
 }
 
 function updateCastButton() {
-  $('cast').disabled = !state.streams.length || !state.devices.has($('device').value);
+  $('cast').disabled = state.busy || !state.streams.length || !state.devices.has($('device').value);
 }
 
 async function loadDevices() {
@@ -277,6 +305,8 @@ function warm() {
 
 async function discover() {
   $('rescan').disabled = true;
+  state.searched = false;
+  if (!state.devices.size) renderDevices();
   try {
     const r = await send({ cmd: 'discover' });
     for (const d of r.devices) state.devices.set(d.id, d);
@@ -286,6 +316,8 @@ async function discover() {
     setStatus(e.message, 'err');
   } finally {
     $('rescan').disabled = false;
+    state.searched = true;
+    if (!state.devices.size) renderDevices();
   }
 }
 
@@ -337,7 +369,7 @@ async function cast() {
   const d = state.devices.get($('device').value);
   if (!s || !d) return;
   setAction(null);
-  $('cast').disabled = true;
+  setBusy(true);
   setStatus('Casting…');
   resetMetrics();
   try {
@@ -397,8 +429,17 @@ async function cast() {
       });
     }
   } finally {
-    updateCastButton();
+    setBusy(false);
   }
+}
+
+// A cast is being set up: this can take a few seconds (the TV starts its
+// player, the helper probes the stream).
+function setBusy(busy) {
+  state.busy = busy;
+  $('cast').textContent = busy ? 'Casting…' : 'Cast';
+  $('cast').setAttribute('aria-busy', String(busy));
+  updateCastButton();
 }
 
 // One contextual follow-up link under the Cast button.
@@ -408,16 +449,98 @@ function setAction(text, run) {
   $('action').textContent = text || '';
 }
 
+// Sends one command to the TV. The remote has usually shown its effect
+// already (see predict); if it failed, the remote goes back to what the TV
+// last reported.
 async function control(action, value, trackIds) {
   try {
     await send({ cmd: 'control', action, value, trackIds });
-    if (action === 'stop') {
-      castEnded();
-      setStatus('Stopped');
-    }
   } catch (e) {
     setStatus(e.message, 'err');
+    send({ cmd: 'state' })
+      .then((r) => (r.active ? r.media && showMedia(r.media) : castEnded()))
+      .catch(() => {});
   }
+}
+
+// One request at a time; while it runs only the newest value waits. Dragging
+// a slider or holding a key then costs the TV a few commands, not hundreds.
+function latest(run, idle = () => {}) {
+  let busy = false;
+  let next = null;
+  const go = (v) => {
+    if (busy) {
+      next = { v };
+      return;
+    }
+    busy = true;
+    run(v).finally(() => {
+      busy = false;
+      const waiting = next;
+      next = null;
+      if (waiting) go(waiting.v);
+      else idle();
+    });
+  };
+  return go;
+}
+// state.seeking: where the user asked to go, until the TV has been told the
+// last of it. Reports that arrive meanwhile are about an earlier request and
+// must not move the bar back (see showMedia).
+const sendSeek = latest(
+  (t) => control('seek', t),
+  () => (state.seeking = null),
+);
+const sendVolume = latest((v) => control('volume', v));
+
+// The remote shows a command's effect at once instead of after the TV's
+// answer; the TV's next report replaces the guess.
+function predict(patch) {
+  if (!state.media) return;
+  state.media = { ...state.media, ...patch, at: Date.now() };
+  showPlayer();
+}
+
+function togglePlay() {
+  const m = state.media;
+  const paused = m?.state === 'PAUSED';
+  if (m) predict({ state: paused ? 'PLAYING' : 'PAUSED', currentTime: positionNow(m, duration(m)) });
+  control(paused ? 'play' : 'pause');
+}
+
+function seekTo(t) {
+  state.seeking = t;
+  predict({ currentTime: t, state: state.media?.state === 'PLAYING' ? 'BUFFERING' : state.media?.state });
+  sendSeek(t);
+}
+
+function seekBy(delta) {
+  const m = state.media || {};
+  const now = positionNow(m, duration(m));
+  // No position reported yet: the helper asks the TV where it is.
+  if (!Number.isFinite(now)) return void control('seekBy', delta);
+  seekTo(Math.max(now + delta, 0));
+}
+
+// The slider follows the hand; the TV's echo of an older value must not pull
+// it back while it moves.
+let volumeTouched = 0;
+function showVolume(level) {
+  $('volume').value = level;
+  $('volume').setAttribute('aria-valuetext', `${Math.round(Number($('volume').value) * 100)}%`);
+}
+function setVolume(level) {
+  volumeTouched = Date.now();
+  showVolume(Math.min(Math.max(level, 0), 1));
+  sendVolume(Number($('volume').value));
+}
+
+// Stop takes the helper and its relay down whether or not the TV answers
+// (the service worker sees to that), so the remote does not wait for it.
+function stop() {
+  castEnded();
+  setStatus('Stopped');
+  send({ cmd: 'control', action: 'stop', value: 0 }).catch((e) => setStatus(`Stopped here, but the TV did not confirm: ${e.message}`, 'err'));
 }
 
 const fmt = (t) => {
@@ -449,16 +572,17 @@ function describeMetrics(m) {
   };
 }
 
+let sparkLine = null;
 function drawSpark(values) {
-  const svg = $('spark');
-  const NS = 'http://www.w3.org/2000/svg';
+  if (!sparkLine?.isConnected) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const base = document.createElementNS(NS, 'line');
+    for (const [k, v] of Object.entries({ x1: 0, y1: 39, x2: 300, y2: 39 })) base.setAttribute(k, v);
+    sparkLine = document.createElementNS(NS, 'polyline');
+    $('spark').replaceChildren(base, sparkLine);
+  }
   const top = Math.max(1, ...values);
-  const pts = values.map((v, i) => `${((i / 59) * 300).toFixed(1)},${(38 - (v / top) * 34).toFixed(1)}`).join(' ');
-  const base = document.createElementNS(NS, 'line');
-  for (const [k, v] of Object.entries({ x1: 0, y1: 39, x2: 300, y2: 39 })) base.setAttribute(k, v);
-  const line = document.createElementNS(NS, 'polyline');
-  line.setAttribute('points', pts);
-  svg.replaceChildren(base, line);
+  sparkLine.setAttribute('points', values.map((v, i) => `${((i / 59) * 300).toFixed(1)},${(38 - (v / top) * 34).toFixed(1)}`).join(' '));
 }
 
 function showMetrics(m) {
@@ -498,23 +622,32 @@ function positionNow(m, total) {
   return Math.min(Math.max(m.currentTime + since, 0), total || Infinity);
 }
 
+// No duration: a live stream (or not known yet).
+const duration = (m) => (m?.duration > 0 && Number.isFinite(m.duration) ? m.duration : 0);
+
 // Draws the remote from state.media (null: the TV has not reported yet).
 function showPlayer() {
   const m = state.media || {};
   const paused = m.state === 'PAUSED';
   $('iconPlay').toggleAttribute('hidden', !paused);
   $('iconPause').toggleAttribute('hidden', paused);
-  $('playPause').title = paused ? 'Play' : 'Pause';
+  $('playPause').title = paused ? 'Play (Space)' : 'Pause (Space)';
   $('playPause').setAttribute('aria-label', paused ? 'Play' : 'Pause');
 
   const text = m.idleReason === 'FINISHED' ? 'Finished' : STATE_TEXT.get(m.state) || 'Starting';
   const mode = state.mode === 'proxy' ? 'relayed' : state.mode === 'direct' ? 'direct' : '';
   $('pill').dataset.state = STATE_TEXT.has(m.state) ? m.state.toLowerCase() : '';
   $('pillText').textContent = mode ? `${text} · ${mode}` : text;
+  showProgress();
+  showTracks(m);
+}
 
-  // No duration: a live stream (or not known yet). The bar is then inactive.
-  const total = m.duration > 0 && Number.isFinite(m.duration) ? m.duration : 0;
-  const now = positionNow(m, total);
+// The bar and the clock: all that changes between two reports from the TV.
+// While the bar is dragged it shows where the hand is, not where the TV is.
+function showProgress() {
+  const m = state.media || {};
+  const total = duration(m); // none: the bar is inactive
+  const now = state.scrub ?? positionNow(m, total);
   const bar = $('progress');
   $('progressFill').style.width = `${total ? (100 * (now || 0)) / total : 0}%`;
   bar.setAttribute('aria-disabled', String(!total));
@@ -523,7 +656,6 @@ function showPlayer() {
   bar.setAttribute('aria-valuetext', total ? `${fmt(now)} of ${fmt(total)}` : fmt(now));
   $('timeNow').textContent = fmt(now);
   $('timeTotal').textContent = total ? fmt(total) : '';
-  showTracks(m);
 }
 
 // Subtitle and audio tracks the TV found in the stream. Their names come from
@@ -558,18 +690,21 @@ function pickTracks() {
 
 // Between the TV's reports the remote counts along by itself.
 setInterval(() => {
-  if (state.media?.state === 'PLAYING' && !$('controls').hidden) showPlayer();
+  if (state.media?.state === 'PLAYING' && !$('controls').hidden) showProgress();
 }, 500);
 
 function showMedia(m) {
-  state.media = m;
-  showPlayer();
   if (m.state === 'IDLE' && m.idleReason) {
-    // Over for the service worker too: there is nothing to go back to.
-    state.casting = false;
-    $('backToPlaying').hidden = true;
+    // A new cast replaces what was playing: the old video's farewell is not news.
+    if (state.busy && m.idleReason === 'INTERRUPTED') return;
+    // Over for the service worker too: a remote for nothing helps nobody, so
+    // back to the form, where the next cast starts.
+    castEnded();
     setStatus(m.idleReason === 'FINISHED' ? 'Finished' : `TV stopped: ${m.idleReason.toLowerCase()}`, m.idleReason === 'ERROR' ? 'err' : '');
+    return;
   }
+  state.media = state.seeking == null ? m : { ...m, currentTime: state.seeking };
+  showPlayer();
 }
 
 chrome.runtime.onMessage.addListener((m, sender) => {
@@ -582,7 +717,7 @@ chrome.runtime.onMessage.addListener((m, sender) => {
   } else if (m.type === 'media' && typeof m.state === 'string') {
     showMedia(m);
   } else if (m.type === 'volume' && typeof m.level === 'number') {
-    $('volume').value = m.level;
+    if (Date.now() - volumeTouched > 1000) showVolume(m.level);
   } else if (m.type === 'metrics') {
     showMetrics(m);
   } else if (m.type === 'helper' && m.outdated === true) {
@@ -601,23 +736,82 @@ $('relay').addEventListener('change', (e) => chrome.storage.local.set({ relay: e
 chrome.storage.local.get('relay').then(({ relay }) => ($('relay').checked = !!relay));
 $('rescan').addEventListener('click', discover);
 $('cast').addEventListener('click', cast);
-$('stop').addEventListener('click', () => control('stop'));
-$('playPause').addEventListener('click', () => control(state.media?.state === 'PAUSED' ? 'play' : 'pause'));
-$('volume').addEventListener('change', (e) => control('volume', Number(e.target.value)));
-for (const b of document.querySelectorAll('[data-seek]')) b.addEventListener('click', () => control('seekBy', Number(b.dataset.seek)));
-// The progress bar is a slider: click to jump, arrow keys for 10 s steps.
-// A live stream (no duration) cannot be seeked.
-const SEEK_KEYS = new Map([['ArrowLeft', -10], ['ArrowDown', -10], ['ArrowRight', 10], ['ArrowUp', 10]]);
-$('progress').addEventListener('click', (e) => {
-  const total = state.media?.duration;
-  if (!(total > 0)) return;
-  const box = e.currentTarget.getBoundingClientRect();
-  control('seek', Math.min(Math.max((e.clientX - box.left) / box.width, 0), 1) * total);
+$('stop').addEventListener('click', stop);
+$('playPause').addEventListener('click', togglePlay);
+$('volume').addEventListener('input', (e) => setVolume(Number(e.target.value)));
+for (const b of document.querySelectorAll('[data-seek]')) b.addEventListener('click', () => seekBy(Number(b.dataset.seek)));
+
+// The progress bar is a slider: click or drag to jump (the TV is told once,
+// on release), arrow keys for 10 s steps, Page Up/Down for a minute, Home for
+// the start. A live stream (no duration) cannot be seeked.
+const bar = $('progress');
+const pointed = (e) => {
+  const box = bar.getBoundingClientRect();
+  return Math.min(Math.max((e.clientX - box.left) / box.width, 0), 1);
+};
+bar.addEventListener('pointerdown', (e) => {
+  const total = duration(state.media);
+  if (!total || e.button !== 0) return;
+  try {
+    bar.setPointerCapture(e.pointerId); // the drag may leave the thin bar
+  } catch {}
+  bar.classList.add('scrubbing');
+  state.scrub = pointed(e) * total;
+  showProgress();
 });
-$('progress').addEventListener('keydown', (e) => {
-  if (!SEEK_KEYS.has(e.key) || !(state.media?.duration > 0)) return;
+bar.addEventListener('pointermove', (e) => {
+  const total = duration(state.media);
+  if (!total) return;
+  const at = pointed(e);
+  const tip = $('scrubTip');
+  tip.textContent = fmt(at * total);
+  tip.style.left = `clamp(20px, ${(100 * at).toFixed(2)}%, calc(100% - 20px))`;
+  tip.hidden = false;
+  if (state.scrub == null) return;
+  state.scrub = at * total;
+  showProgress();
+});
+const endScrub = (commit) => () => {
+  if (!bar.matches(':hover')) $('scrubTip').hidden = true;
+  if (state.scrub == null) return;
+  const t = state.scrub;
+  state.scrub = null;
+  bar.classList.remove('scrubbing');
+  if (commit) seekTo(t);
+  else showProgress();
+};
+bar.addEventListener('pointerup', endScrub(true));
+bar.addEventListener('pointercancel', endScrub(false));
+bar.addEventListener('pointerleave', () => {
+  if (state.scrub == null) $('scrubTip').hidden = true;
+});
+const SEEK_KEYS = new Map([['ArrowLeft', -10], ['ArrowDown', -10], ['ArrowRight', 10], ['ArrowUp', 10], ['PageDown', -60], ['PageUp', 60]]);
+bar.addEventListener('keydown', (e) => {
+  if (!duration(state.media) || !(SEEK_KEYS.has(e.key) || e.key === 'Home')) return;
   e.preventDefault();
-  control('seekBy', SEEK_KEYS.get(e.key));
+  if (e.key === 'Home') seekTo(0);
+  else seekBy(SEEK_KEYS.get(e.key));
+});
+
+// The remote's keys, wherever the focus is, unless the focused control has
+// its own use for them: Space or K plays and pauses, Left/Right seek 10 s,
+// Up/Down change the volume.
+document.addEventListener('keydown', (e) => {
+  if ($('controls').hidden || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest?.('select, input, [role="slider"]')) return;
+  if (e.key === 'k' || e.key === 'K' || (e.key === ' ' && !e.target.closest?.('button, summary'))) togglePlay();
+  else if (e.key === 'ArrowLeft') seekBy(-10);
+  else if (e.key === 'ArrowRight') seekBy(10);
+  else if (e.key === 'ArrowUp') setVolume(Number($('volume').value) + 0.05);
+  else if (e.key === 'ArrowDown') setVolume(Number($('volume').value) - 0.05);
+  else return;
+  e.preventDefault();
+});
+
+// Whether the stats are open is the user's choice, kept across popups.
+chrome.storage.local.get('statsOpen').then(({ statsOpen }) => {
+  if (statsOpen === false) $('metrics').open = false;
+  $('metrics').addEventListener('toggle', () => chrome.storage.local.set({ statsOpen: $('metrics').open }));
 });
 $('gear').addEventListener('click', () => {
   const open = $('settings').hidden;
@@ -708,7 +902,7 @@ send({ cmd: 'state' })
       setView('playing');
     }
     if (r.active && r.media) showMedia(r.media);
-    if (r.volume) $('volume').value = r.volume.level;
+    if (typeof r.volume?.level === 'number') showVolume(r.volume.level);
     if (r.active && r.metrics) showMetrics(r.metrics);
   })
   .catch(() => {});
