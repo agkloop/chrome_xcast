@@ -243,7 +243,7 @@ Playing  0:00 / 1:34:00
 
 | | |
 |---|---|
-| `xcast -d bedroom film.mp4` | Skip the question: part of the TV's name, or its IP address. |
+| `xcast -d bedroom film.mp4` | Skip the question: part of the TV's name, or its IP address. A TV this computer has never cast to is confirmed once when picked by name. |
 | `xcast -at 1:23:45 film.mp4` | Start at a position. |
 | `xcast -title "Film night" film.mp4` | What the TV shows as the title (default "XCast"). Every Cast controller on your network can read it. |
 

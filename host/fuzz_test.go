@@ -75,15 +75,29 @@ func FuzzRewriteHLS(f *testing.F) {
 		if len(src) > maxManifest {
 			t.Skip() // serveRewritten never passes on more
 		}
-		uris, grown := 0, 0
-		out, _ := rewriteHLS(src, base, func(u *url.URL) string {
-			tok := p.fileURL(s, u.String())
-			uris++
-			grown += len(tok)
-			return tok
-		})
-		if out != nil && (uris > maxManifestURIs || grown > maxRewritten) {
-			t.Fatalf("served a playlist with %d rewritten URIs, %d bytes of tokens", uris, grown)
+		for _, strict := range []bool{false, true} {
+			uris, grown := 0, 0
+			count := func(tok string) string {
+				uris++
+				grown += len(tok)
+				return tok
+			}
+			out, _ := rewriteHLS(src, base, strict,
+				func(u *url.URL) string { return count(p.fileURL(s, u.String())) },
+				func(u *url.URL) string { return count(p.listURL(s, u.String())) })
+			if out != nil && (uris > maxManifestURIs || grown > maxRewritten) {
+				t.Fatalf("served a playlist with %d rewritten URIs, %d bytes of tokens", uris, grown)
+			}
+			if !strict {
+				continue
+			}
+			// Private relay: no line the player takes for a URI leads anywhere
+			// but the relay.
+			for _, line := range strings.Split(string(out), "\n") {
+				if line = strings.TrimSpace(line); line != "" && line[0] != '#' && !strings.HasPrefix(line, p.base+"/") && netRef(line) {
+					t.Fatalf("a URI line left for the TV to follow: %q", line)
+				}
+			}
 		}
 	})
 }

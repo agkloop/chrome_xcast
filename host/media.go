@@ -308,8 +308,8 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 // format and liveness of a media playlist.
 func scanHLS(body []byte, base *url.URL) (variant *url.URL, fmp4, live bool) {
 	master, ended, wantVariant := false, false, false
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
+	eachLine(body, func(raw []byte) bool {
+		line := string(bytes.TrimSpace(raw))
 		switch {
 		case strings.HasPrefix(line, "#EXT-X-STREAM-INF"):
 			master, wantVariant = true, true
@@ -323,20 +323,13 @@ func scanHLS(body []byte, base *url.URL) (variant *url.URL, fmp4, live bool) {
 			}
 			wantVariant = false
 		}
-	}
+		return true
+	})
 	return variant, fmp4, !master && !ended
 }
 
 func resolveHTTP(base *url.URL, ref string) *url.URL {
-	r, err := url.Parse(ref)
-	if err != nil {
-		return nil
-	}
-	u := base.ResolveReference(r)
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil
-	}
-	u.Fragment = ""
+	u, _ := refURL(base, ref)
 	return u
 }
 

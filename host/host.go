@@ -404,7 +404,7 @@ func (h *host) plan(ctx context.Context, devIP netip.Addr, up *upstream, u *url.
 			return nil, &codedErr{"UPSTREAM", u.Hostname() + " serves this DASH stream from its top directory. Relaying that with your cookies would open the whole site to the TV's network, so XCast does not."}
 		}
 	}
-	return &mediaPlan{mode: "proxy", contentID: p.entryURL(s, u), mediaInfo: *r.info, sess: s}, nil
+	return &mediaPlan{mode: "proxy", contentID: p.entryURL(s, u, r.info.kind != "file"), mediaInfo: *r.info, sess: s}, nil
 }
 
 // planFile prepares a video file from this computer: always through the

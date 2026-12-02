@@ -377,7 +377,7 @@ func (c *castConn) appFrom(ctx context.Context, req map[string]any, appID string
 	if req["type"] != "LAUNCH" {
 		return nil, &codedErr{"NO_SESSION", "player is no longer running on the TV"}
 	}
-	return nil, &codedErr{"DEVICE", strings.TrimSpace("TV refused to start the player: " + st.Type + " " + st.Reason)}
+	return nil, &codedErr{"DEVICE", strings.TrimSpace("TV refused to start the player: " + cleanLabel(st.Type, 40) + " " + cleanLabel(st.Reason, 80))}
 }
 
 // join attaches to the receiver app if it is still running; it never launches.

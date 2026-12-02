@@ -204,7 +204,7 @@ func TestProxyEndToEnd(t *testing.T) {
 	defer p.Close()
 	s, _ := p.newSession(upst, dev)
 	s.m = newCastMetrics("proxy")
-	entry := p.entryURL(s, u)
+	entry := p.entryURL(s, u, true)
 
 	get := func(raw string) (int, string, http.Header) {
 		t.Helper()
@@ -272,7 +272,7 @@ func TestProxyEndToEnd(t *testing.T) {
 			t.Fatalf("proxy URL leaks %q", leak)
 		}
 	}
-	if entry != p.entryURL(s, u) {
+	if entry != p.entryURL(s, u, true) {
 		t.Fatal("tokens must be stable for the same URL")
 	}
 	// A second cast must not cut off the first until it is committed.
@@ -284,7 +284,7 @@ func TestProxyEndToEnd(t *testing.T) {
 	if code, _, _ := get(segs[0]); code != 200 {
 		t.Fatalf("old session died with the failed cast: %d", code)
 	}
-	if code, _, _ := get(p.entryURL(s2, u)); code != http.StatusForbidden {
+	if code, _, _ := get(p.entryURL(s2, u, true)); code != http.StatusForbidden {
 		t.Fatalf("dropped session still served: %d", code)
 	}
 	s3, _ := p.newSession(upst, dev)
@@ -292,7 +292,7 @@ func TestProxyEndToEnd(t *testing.T) {
 	if code, _, _ := get(segs[0]); code != http.StatusForbidden {
 		t.Fatalf("superseded session still served: %d", code)
 	}
-	if code, _, _ := get(p.entryURL(s3, u)); code != 200 {
+	if code, _, _ := get(p.entryURL(s3, u, true)); code != 200 {
 		t.Fatalf("committed session: %d", code)
 	}
 
@@ -596,7 +596,7 @@ func TestRelayOnlyMedia(t *testing.T) {
 	}
 
 	// Issue 2: nothing of the DASH URL is readable, and it still plays.
-	entry := p.entryURL(s, u)
+	entry := p.entryURL(s, u, true)
 	code, manifest := get(entry)
 	if code != 200 || strings.Contains(entry+manifest, "manifest") || strings.Contains(entry+manifest, "SECRET") || strings.Contains(entry+manifest, "vod") {
 		t.Fatalf("DASH entry: %d %q %q", code, entry, manifest)
@@ -636,7 +636,7 @@ func TestRelayOnlyMedia(t *testing.T) {
 	if _, ok := p.dirURL(s, top); ok {
 		t.Error("directory grant on the whole cookie host")
 	}
-	if code, _ := get(p.entryURL(s, top)); code != http.StatusBadGateway {
+	if code, _ := get(p.entryURL(s, top, true)); code != http.StatusBadGateway {
 		t.Errorf("top-level DASH manifest relayed with cookies: %d", code)
 	}
 	plain, _ := p.newSession(newUpstream(loopbackPolicy(), top, &mediaReq{}), dev)
@@ -1277,9 +1277,11 @@ func TestPlayCommandLine(t *testing.T) {
 	}
 	for _, c := range []struct{ want, typed, id string }{
 		{"", "2\n", "b"},
-		{"", "\n", "a"},        // Enter takes the first, which is a TV used before
-		{"", "9\nx\n2\n", "b"}, // asks again
-		{"bedroom", "", "b"},
+		{"", "\n", "a"},           // Enter takes the first, which is a TV used before
+		{"", "9\nx\n2\n", "b"},    // asks again
+		{"living", "", "a"},       // by name: a TV used before
+		{"bedroom", "y\n", "b"},   // by name, new: asks first
+		{"192.168.1.21", "", "b"}, // by address: the user named exactly this one
 		{"192.168.1.20", "", "a"},
 	} {
 		if id, out, err := pick(c.want, c.typed); err != nil || id != c.id {
@@ -1287,7 +1289,7 @@ func TestPlayCommandLine(t *testing.T) {
 		}
 	}
 	// Nothing plays on a TV nobody chose.
-	for _, c := range []struct{ want, typed string }{{"", ""}, {"", "q\n"}, {"tv", ""}, {"kitchen", ""}, {"", "7\n8\n9\n"}} {
+	for _, c := range []struct{ want, typed string }{{"", ""}, {"", "q\n"}, {"tv", ""}, {"kitchen", ""}, {"", "7\n8\n9\n"}, {"bedroom", ""}, {"bedroom", "\n"}, {"bedroom", "n\n"}} {
 		if id, _, err := pick(c.want, c.typed); err == nil {
 			t.Errorf("chooseDevice(%q, %q) picked %q by itself", c.want, c.typed, id)
 		}

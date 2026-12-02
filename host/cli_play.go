@@ -137,7 +137,7 @@ func cliPlay(args []string) {
 		case ev := <-events:
 			switch ev["type"] {
 			case "disconnected":
-				fmt.Println("Lost the TV:", ev["reason"])
+				fmt.Println("Lost the TV:", cleanLabel(fmt.Sprint(ev["reason"]), 200))
 				h.shutdown()
 				os.Exit(1)
 			case "media":
@@ -152,12 +152,8 @@ func cliPlay(args []string) {
 					}
 					os.Exit(0)
 				}
-				if s != state && s != "IDLE" {
+				if line := stateLine(s, pos, total); line != "" && s != state {
 					state = s
-					line := strings.ToUpper(s[:1]) + strings.ToLower(s[1:]) + "  " + clock(pos)
-					if total > 0 {
-						line += " / " + clock(total)
-					}
 					fmt.Println(line)
 				}
 			}
@@ -170,6 +166,21 @@ func cliPlay(args []string) {
 			}
 		}
 	}
+}
+
+// stateLine is what the remote prints when the TV's state changes, or "" for
+// a state that is not shown. The state is the TV's word, so it is looked up,
+// never printed: a terminal obeys what it is sent.
+func stateLine(state string, pos, total float64) string {
+	name := map[string]string{"PLAYING": "Playing", "PAUSED": "Paused", "BUFFERING": "Buffering", "LOADING": "Loading"}[state]
+	if name == "" {
+		return ""
+	}
+	line := name + "  " + clock(pos)
+	if total > 0 {
+		line += " / " + clock(total)
+	}
+	return line
 }
 
 var errQuit = errors.New("quit")
@@ -222,7 +233,9 @@ func playCommand(h *host, line, state string) error {
 
 // chooseDevice picks the TV: the one -d names, or the one the user picks from
 // the list. It never picks by itself, not even when there is only one: a video
-// should not start on a TV nobody chose.
+// should not start on a TV nobody chose. A name is something any device on the
+// network can announce, so -d by name takes a TV without asking only if this
+// computer has cast to it before (its identity is then checked on connecting).
 func chooseDevice(devs []Device, want string, in io.Reader, out io.Writer) (Device, error) {
 	if len(devs) == 0 {
 		return Device{}, errors.New("no TV found on this network (is this computer on the same network, and is local network access allowed for your terminal?)")
@@ -235,7 +248,16 @@ func chooseDevice(devs []Device, want string, in io.Reader, out io.Writer) (Devi
 			}
 		}
 		if len(hits) == 1 {
-			return hits[0], nil
+			d := hits[0]
+			if d.Known || d.Host == want {
+				return d, nil
+			}
+			listDevices(out, hits)
+			fmt.Fprintf(out, "This computer has not cast to %s before. Cast to it? [y/N]: ", d.Name)
+			if sc := bufio.NewScanner(in); sc.Scan() && strings.EqualFold(strings.TrimSpace(sc.Text()), "y") {
+				return d, nil
+			}
+			return Device{}, errors.New("nothing cast. To name a new TV without being asked, use its address: -d " + d.Host)
 		}
 		if len(hits) == 0 {
 			fmt.Fprintf(out, "No TV matches %q. Found:\n", want)

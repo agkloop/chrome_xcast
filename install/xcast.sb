@@ -40,6 +40,11 @@
   (global-name "com.apple.networkd"))
 
 (allow system-socket)
-(allow network-outbound)
+;; The internet and the TV, and the one local socket name lookups go through.
+;; Not every socket on this computer: Docker's, an SSH agent's and the like
+;; stay out of reach.
+(allow network-outbound
+  (remote ip)
+  (literal "/private/var/run/mDNSResponder"))
 (allow network-bind (local ip))
 (allow network-inbound (local tcp) (local udp))

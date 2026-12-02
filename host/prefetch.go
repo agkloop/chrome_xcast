@@ -19,7 +19,9 @@ import (
 const (
 	pfMaxTotal = 64 << 20 // held, plus pfMaxItem for each fetch in flight
 	pfMaxItem  = 16 << 20
-	pfMaxNext  = 50000
+	pfMaxNext  = 50000   // segments whose order is remembered
+	pfMaxKnown = 8 << 20 // bytes of their addresses
+	pfMaxURL   = 4096    // a segment with a longer address is not read ahead
 	pfMaxLists = 64
 	pfDepth    = 4
 	pfParallel = 2
@@ -46,6 +48,7 @@ type prefetcher struct {
 	pos      map[string]string // playlist -> segment the TV asked for last
 	seen     map[string]int    // playlist -> value of asks at that moment
 	asks     int               // segment requests so far
+	known    int               // bytes of the addresses in list
 	inflight int
 	size     int
 	closed   bool
@@ -62,13 +65,29 @@ func newPrefetcher() *prefetcher {
 func (pf *prefetcher) learn(playlist string, segments []string) {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
-	if len(pf.next)+len(segments) > pfMaxNext {
-		pf.next, pf.list = map[string]string{}, map[string]string{}
+	add := 0
+	for _, seg := range segments {
+		add += len(seg)
 	}
-	for i := 0; i < len(segments) && len(pf.next) < pfMaxNext; i++ {
-		pf.list[segments[i]] = playlist
-		if i+1 < len(segments) && segments[i] != segments[i+1] { // byte-range playlists repeat one URL
-			pf.next[segments[i]] = segments[i+1]
+	// Both maps are counted by list, which has every segment: a site that
+	// serves thousands of one-segment playlists adds nothing to next.
+	if len(pf.list)+len(segments) > pfMaxNext || pf.known+add > pfMaxKnown {
+		pf.next, pf.list, pf.known = map[string]string{}, map[string]string{}, 0
+	}
+	for i, seg := range segments {
+		if len(seg) > pfMaxURL {
+			continue
+		}
+		if _, had := pf.list[seg]; !had {
+			if len(pf.list) >= pfMaxNext || pf.known+len(seg) > pfMaxKnown {
+				return
+			}
+			pf.known += len(seg)
+		}
+		pf.list[seg] = playlist
+		// Byte-range playlists repeat one URL.
+		if i+1 < len(segments) && seg != segments[i+1] && len(segments[i+1]) <= pfMaxURL {
+			pf.next[seg] = segments[i+1]
 		}
 	}
 }
@@ -200,8 +219,12 @@ func fetchSegment(ctx context.Context, s *session, target string) (http.Header, 
 	if err != nil || len(body) > pfMaxItem {
 		return nil, nil
 	}
-	// Same rule as forward: the TV's own request then gets the refusal.
-	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); isDocument(mt, body[:min(len(body), 512)]) {
+	// Same rules as forward: the TV's own request then gets the refusal, or
+	// the playlist rewritten. A playlist listed as a segment is never held as
+	// the site sent it.
+	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	head := body[:min(len(body), 512)]
+	if hls, dash := sniffManifest(mt, head, resp.Request.URL); hls || dash || isDocument(mt, head) {
 		return nil, nil
 	}
 	hdr := resp.Header.Clone()
