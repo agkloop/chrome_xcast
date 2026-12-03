@@ -264,8 +264,11 @@ func standIn(t *testing.T, script string) (argsFile string) {
 	return argsFile
 }
 
-const growing = `for a; do out=$a; done
+// Its picture begins two seconds before the position asked for, as a real
+// one does when that position is not a key frame.
+const growing = `for a; do case $a in *index.m3u8) out=$a;; esac; done
 dir=$(dirname "$out")
+printf '#software: x\n#tb 0: 1/1000\n#media_type 0: video\n0,      -2080,      -2000,       40,      100, 0x0\n'
 printf 'SEGMENT' > "$dir/s00000.ts"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:12.5,\ns00000.ts\n' > "$out"
 exec sleep 30
@@ -291,7 +294,7 @@ func TestConvertedStream(t *testing.T) {
 	}
 	plan = h.withConversion(context.Background(), dev, nil, nil, m, plan)
 	c := plan.conv
-	if c == nil || plan.contentType != ctHLS || plan.kind != "hls" || plan.live || c.start != 20 || c.total != 60 || !plan.described().Converted {
+	if c == nil || plan.contentType != ctHLS || plan.kind != "hls" || plan.live || c.start != 18 || c.total != 60 || !plan.described().Converted {
 		t.Fatalf("not converted: %+v (%s)", plan, plan.convErr)
 	}
 	if strings.Contains(plan.contentID, "Holiday") || strings.Contains(plan.contentID, c.dir) || !strings.Contains(plan.contentID, "/c/") {
@@ -300,7 +303,7 @@ func TestConvertedStream(t *testing.T) {
 	// ffmpeg was told to read the relay, from where the viewer was, and to
 	// open nothing but HTTP.
 	args, _ := os.ReadFile(argsFile)
-	for _, want := range []string{"-i\n" + source + "\n", "-ss\n20.000\n", "-protocol_whitelist\nhttp,tcp\n", "-c:v\ncopy\n", "-c:a\nac3\n", c.dir} {
+	for _, want := range []string{"-i\n" + source + "\n", "-noaccurate_seek\n-ss\n20.000\n", "-f\nframecrc\npipe:1\n", "-protocol_whitelist\nhttp,tcp\n", "-c:v\ncopy\n", "-c:a\nac3\n", c.dir} {
 		if !strings.Contains(string(args), want) {
 			t.Fatalf("ffmpeg arguments lack %q:\n%s", want, args)
 		}
@@ -360,6 +363,38 @@ func TestConvertedStream(t *testing.T) {
 	close(done.done)
 	if out := string(done.playlist([]byte("#EXTM3U\n#EXTINF:4,\ns00000.ts\n"))); !strings.HasSuffix(out, "#EXT-X-ENDLIST\n") {
 		t.Fatalf("playlist of a stopped converter: %q", out)
+	}
+}
+
+func TestKeyFrameStart(t *testing.T) {
+	const real = "#software: Lavf\n#tb 0: 1/96000\n#media_type 0: video\n#codec_id 0: h264\n0,    -482940,    -474932,     4004,    46896, 0x61bb814d\n"
+	if got := keyFrameStart(real, 600); got < 595.052 || got > 595.054 {
+		t.Fatalf("start = %v", got)
+	}
+	for name, out := range map[string]string{
+		"nothing yet":        "",
+		"no first picture":   "#tb 0: 1/96000\n",
+		"no time base":       "0, -482940, -474932, 4004, 46896, 0x0\n",
+		"after the position": "#tb 0: 1/1000\n0, 0, 500, 40, 1, 0x0\n",
+		"minutes before":     "#tb 0: 1/1000\n0, -90000, -90000, 40, 1, 0x0\n",
+		"before the film":    "#tb 0: 1/1\n0, -50, -50, 1, 1, 0x0\n",
+		"a zero time base":   "#tb 0: 1/0\n0, -5, -5, 1, 1, 0x0\n",
+		"not a number":       "#tb 0: 1/1000\n0, x, y, 40, 1, 0x0\n",
+	} {
+		if got := keyFrameStart(out, 40); got != 40 {
+			t.Errorf("%s: start = %v", name, got)
+		}
+	}
+	// From the beginning there is nothing to correct, and nothing is asked.
+	for _, a := range convArgs("http://x/v", "/d", 0, &streamInfo{VideoCodec: "h264"}) {
+		if a == "-noaccurate_seek" || a == "framecrc" || a == "-ss" {
+			t.Fatalf("from the beginning: %q", a)
+		}
+	}
+	for _, a := range convArgs("http://x/v", "/d", 30, &streamInfo{AudioCodec: "aac"}) {
+		if a == "framecrc" {
+			t.Fatal("sound only: asks for a picture")
+		}
 	}
 }
 
@@ -503,16 +538,17 @@ func TestConvertedSeek(t *testing.T) {
 	h.cc, h.app, h.msid, h.job = cc, app, 7, job
 	h.mu.Unlock()
 
-	// The TV says 5 s; the viewer is at 1:45 of 33:20.
+	// Converting began at the key frame at 1:38, not at 1:40 as asked. The TV
+	// says 5 s; the viewer is at 1:43 of 33:20.
 	h.onCastEvent("MEDIA_STATUS", []byte(`{"status":[{"mediaSessionId":7,"playerState":"PAUSED","currentTime":5,"media":{"duration":-1}}]}`))
-	if ev := next("media", "PAUSED"); ev["currentTime"] != float64(105) || ev["duration"] != float64(2000) {
+	if ev := next("media", "PAUSED"); ev["currentTime"] != float64(103) || ev["duration"] != float64(2000) {
 		t.Fatalf("event = %v", ev)
 	}
 	// Inside what is converted (12.5 s so far): an ordinary seek, in the TV's clock.
 	if err := h.control(ctx, "seek", 108); err != nil {
 		t.Fatal(err)
 	}
-	if got := <-sent; got["type"] != "SEEK" || got["currentTime"] != float64(8) {
+	if got := <-sent; got["type"] != "SEEK" || got["currentTime"] != float64(10) {
 		t.Fatalf("sent to the TV: %v", got)
 	}
 	// Beyond it: converted again from there, loaded from its beginning.
@@ -539,7 +575,7 @@ func TestConvertedSeek(t *testing.T) {
 		return nil
 	}
 	second := settled()
-	if got["type"] != "LOAD" || got["currentTime"] != float64(0) || second == first || second.start != 900 || media["contentId"] != job.plan.contentID ||
+	if got["type"] != "LOAD" || got["currentTime"] != float64(0) || second == first || second.start != 898 || media["contentId"] != job.plan.contentID ||
 		media["contentId"] == plan.contentID || media["streamType"] != "BUFFERED" {
 		t.Fatalf("load after the seek: %v (converter from %v)", got, second.start)
 	}
@@ -557,7 +593,7 @@ func TestConvertedSeek(t *testing.T) {
 		t.Fatalf("sent to the TV: %v", got)
 	}
 	third := settled()
-	if third.start != 50 {
+	if third.start != 48 {
 		t.Fatalf("converting from %v", third.start)
 	}
 	// Stop ends it all.
