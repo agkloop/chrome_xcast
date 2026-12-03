@@ -61,20 +61,47 @@ codesign --force --options runtime -s - "$DEST/xcast-host" 2>/dev/null || echo "
 
 install -m 400 "$ROOT/install/xcast.sb" "$DEST/xcast.sb"
 
+# ffmpeg, if you have it: the helper uses it to convert sound a TV refuses
+# (5.1 AAC) while casting. The sandbox is told exactly which program that is
+# and where its libraries live; nothing else may be started or read.
+NONE=/var/empty/none
+FFMPEG=$NONE FFLIB1=$NONE FFLIB2=$NONE
+if ff=$(command -v ffmpeg 2>/dev/null); then
+  ff=$(/bin/realpath "$ff" 2>/dev/null || printf '%s' "$ff") # the sandbox matches real paths
+  case "$ff" in
+    *\"* | *\\* | *\$* | *\`* | *'
+'*) echo "Skipping ffmpeg: unsupported character in its path." >&2 ;;
+    */Cellar/*) FFMPEG=$ff; FFLIB1="${ff%%/Cellar/*}/Cellar"; FFLIB2="${ff%%/Cellar/*}/opt" ;; # Homebrew
+    /*) FFMPEG=$ff; [ -d "$(dirname "$(dirname "$ff")")/lib" ] && FFLIB1="$(dirname "$(dirname "$ff")")/lib" ;;
+  esac
+fi
+
 # Chrome starts this wrapper; it puts the helper in the sandbox.
 WRAPPER="$DEST/xcast-host-sandboxed"
-rm -f "$WRAPPER"
-cat > "$WRAPPER" <<WRAP
+write_wrapper() {
+  rm -f "$WRAPPER"
+  cat > "$WRAPPER" <<WRAP
 #!/bin/sh
 export XCAST_DATA="$DEST/data"
-exec /usr/bin/sandbox-exec -D BIN="$DEST/xcast-host" -D DIR="$DEST" -D DATA="$DEST/data" -f "$DEST/xcast.sb" "$DEST/xcast-host" "\$@"
+export XCAST_FFMPEG="$(ffmpeg_env)"
+exec /usr/bin/sandbox-exec -D BIN="$DEST/xcast-host" -D DIR="$DEST" -D DATA="$DEST/data" -D FFMPEG="$FFMPEG" -D FFLIB1="$FFLIB1" -D FFLIB2="$FFLIB2" -f "$DEST/xcast.sb" "$DEST/xcast-host" "\$@"
 WRAP
-chmod 500 "$WRAPPER"
+  chmod 500 "$WRAPPER"
+}
+ffmpeg_env() { [ "$FFMPEG" = "$NONE" ] || printf '%s' "$FFMPEG"; }
+write_wrapper
 
 # Refuse to install a sandbox that does not work on this macOS.
 if ! "$WRAPPER" -selftest >/dev/null 2>&1; then
   echo "Sandbox self-test failed on this macOS version; not installing." >&2
   exit 1
+fi
+# ffmpeg has to start inside the sandbox too. If it does not (libraries in a
+# place the rules above do not cover), XCast works as before, without converting.
+if [ "$FFMPEG" != "$NONE" ] && ! "$WRAPPER" -ffcheck >/dev/null 2>&1; then
+  echo "ffmpeg at $FFMPEG does not run inside the sandbox; installing without sound conversion." >&2
+  FFMPEG=$NONE FFLIB1=$NONE FFLIB2=$NONE
+  write_wrapper
 fi
 
 # Register with every Chrome channel that is present. Each keeps its own folder.
@@ -112,6 +139,7 @@ cat > "$CLI" <<WRAP
 #!/bin/sh
 # xcast [-d tv] [-at time] [-title text] <file>   (xcast with no arguments says more)
 export XCAST_DATA="$DEST/data"
+export XCAST_FFMPEG="$(ffmpeg_env)"
 for last; do :; done
 FILE=/var/empty/none
 RESOLVED=
@@ -124,7 +152,7 @@ case "\${last:-}" in
      fi ;;
 esac
 if [ -n "\$RESOLVED" ]; then set -- -resolved "\$FILE" "\$@"; fi
-exec /usr/bin/sandbox-exec -D BIN="$DEST/xcast-host" -D DIR="$DEST" -D DATA="$DEST/data" -D FILE="\$FILE" -f "$DEST/xcast-cli.sb" "$DEST/xcast-host" -play "\$@"
+exec /usr/bin/sandbox-exec -D BIN="$DEST/xcast-host" -D DIR="$DEST" -D DATA="$DEST/data" -D FFMPEG="$FFMPEG" -D FFLIB1="$FFLIB1" -D FFLIB2="$FFLIB2" -D FILE="\$FILE" -f "$DEST/xcast-cli.sb" "$DEST/xcast-host" -play "\$@"
 WRAP
 chmod 500 "$CLI"
 
@@ -132,6 +160,12 @@ echo "Installed:  $DEST/xcast-host"
 echo "SHA-256:    $(shasum -a 256 "$DEST/xcast-host" | cut -d' ' -f1)"
 echo "Allowed:    $ORIGIN"
 echo "Sandbox:    active (self-test passed)"
+if [ "$FFMPEG" != "$NONE" ]; then
+  echo "Converter:  $FFMPEG (5.1 AAC sound is converted to Dolby Digital while casting)"
+else
+  echo "Converter:  none. A video with 5.1 AAC sound stops on many TVs; to cast those,"
+  echo "            install ffmpeg (brew install ffmpeg) and run this again."
+fi
 echo
 echo "Next:"
 echo "  1. chrome://extensions > Developer mode > Load unpacked > $ROOT/extension"

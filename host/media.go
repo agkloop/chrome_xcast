@@ -239,6 +239,7 @@ type mediaInfo struct {
 	live, fmp4        bool
 	corsOK            bool // a receiver could fetch this without our proxy
 	seeds             []seed
+	det               streamInfo // what the manifest says about itself, for the popup
 }
 
 // seed is a manifest the browser-like probe has already read. The relay
@@ -313,8 +314,11 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 		// the connection goes back to the pool instead of being thrown away.
 		// Not a live manifest, which has to be fresh.
 		if creds {
-			if body, err := io.ReadAll(br); err == nil && !bytes.Contains(body, []byte("dynamic")) {
-				info.keep(raw, resp, body, true, creds)
+			if body, err := io.ReadAll(br); err == nil {
+				dashDetails(body, &info.det)
+				if !bytes.Contains(body, []byte("dynamic")) {
+					info.keep(raw, resp, body, true, creds)
+				}
 			}
 		}
 	case "hls":
@@ -324,6 +328,7 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 		}
 		variant, fmp4, live := scanHLS(body, resp.Request.URL)
 		info.fmp4, info.live = fmp4, live
+		hlsDetails(body, &info.det)
 		if variant != nil || !live { // a live media playlist has to be fresh
 			info.keep(raw, resp, body, false, creds)
 		}
@@ -336,6 +341,7 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 				info.corsOK = false
 			default:
 				info.fmp4, info.live = vi.fmp4, vi.live
+				info.det.Duration = vi.det.Duration
 				info.corsOK = info.corsOK && vi.corsOK
 				info.seeds = append(info.seeds, vi.seeds...)
 			}
@@ -377,6 +383,11 @@ type mediaPlan struct {
 	mode, contentID string
 	mediaInfo
 	sess *session // nil in direct mode
+
+	stream  *streamInfo // resolution, codecs, channels: what is known
+	conv    *converter  // non-nil while the sound is converted
+	source  string      // relay address of the unconverted stream, which ffmpeg reads
+	convErr string      // why converting did not work, if it was tried
 }
 
 func (p *mediaPlan) loadMedia(title string) map[string]any {

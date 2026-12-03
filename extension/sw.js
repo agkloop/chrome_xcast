@@ -7,7 +7,7 @@ const IDLE_MS = 60_000;
 const FINAL_IDLE = new Set(['FINISHED', 'ERROR', 'CANCELLED', 'INTERRUPTED']);
 // What this extension needs from the helper (host.go, protoVersion). A helper
 // from before the check existed does not know the question: that counts as 0.
-const NEED_PROTO = 1;
+const NEED_PROTO = 2;
 
 // Content scripts (watch.js runs inside web pages) get no access to storage.
 chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
@@ -20,6 +20,7 @@ let idleTimer = 0;
 let lastMedia = null;
 let lastVolume = null;
 let lastMetrics = null; // this cast only, memory only
+let lastStream = null; // { mode, stream }: how this cast travels and what is in it
 const pending = new Map();
 
 function connect() {
@@ -49,6 +50,7 @@ function reset(reason) {
   active = false;
   lastMedia = null;
   lastMetrics = null;
+  lastStream = null;
   for (const p of pending.values()) p.reject(Object.assign(new Error(reason), { code: 'HOST' }));
   pending.clear();
 }
@@ -110,11 +112,15 @@ function onHostMessage(m) {
   if (m.type === 'device') cacheDevice(m.device);
   if (m.type === 'volume') lastVolume = m;
   if (m.type === 'metrics') lastMetrics = m;
+  // The helper loaded the video another way after its answer to the cast (it
+  // retries once through the relay when the TV gives up on a direct one).
+  if (m.type === 'stream') lastStream = describe(m);
   if (m.type === 'disconnected') {
     // Helper gave up on the TV (it already retried and revoked the proxy).
     active = false;
     lastMedia = null;
     lastMetrics = null;
+    lastStream = null;
     armIdle();
   }
   if (m.type === 'media') {
@@ -136,6 +142,12 @@ function onHostMessage(m) {
     }
   }
   notify(m);
+}
+
+// What the helper said about how a cast travels: its mode and the details of
+// the stream. Only those two are kept.
+function describe(m) {
+  return { mode: typeof m.mode === 'string' ? m.mode : '', stream: m.stream && typeof m.stream === 'object' ? m.stream : null };
 }
 
 function notify(m) {
@@ -174,6 +186,7 @@ async function handle(msg) {
       const r = await call({ type: 'cast', device: msg.device, media: msg.media }, 90_000);
       active = true;
       lastMetrics = null; // a new cast starts its numbers from zero
+      lastStream = describe(r);
       clearTimeout(idleTimer);
       return r;
     }
@@ -185,10 +198,14 @@ async function handle(msg) {
         // its proxy down.
         if (msg.action === 'stop') shutdown();
       }
+    case 'probe':
+      // What is in a stream (size of the picture, formats, length), for the
+      // list in the popup. Nothing is cast and no TV is contacted.
+      return call({ type: 'probe', media: msg.media }, 15_000);
     case 'forget':
       return call({ type: 'forget', device: msg.device }, 5000);
     case 'state':
-      return { active, media: lastMedia, volume: lastVolume, metrics: lastMetrics };
+      return { active, media: lastMedia, volume: lastVolume, metrics: lastMetrics, mode: lastStream?.mode || '', stream: lastStream?.stream || null };
     default:
       throw new Error('Unknown command');
   }

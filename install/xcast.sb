@@ -2,7 +2,8 @@
 ;; network relay needs. The helper parses hostile input (playlists, mDNS,
 ;; Cast replies); if a parser bug is ever exploited, the attacker lands in a
 ;; process that cannot read your files, cannot start other programs (except
-;; caffeinate, below) and can write only to its own small data folder.
+;; caffeinate and, if you have it, ffmpeg, below) and can write only to its
+;; own data folder.
 (version 1)
 (deny default)
 (import "system.sb")
@@ -17,6 +18,13 @@
 (allow process-exec (literal "/usr/bin/caffeinate"))
 (allow signal (target children))
 (allow mach-lookup (global-name "com.apple.PowerManagement.control"))
+;; Converting sound the TV refuses (host/convert.go): ffmpeg, if the installer
+;; found one on this computer, and the libraries it is built from. It runs in
+;; this same sandbox: it reads the video from the helper's relay and writes
+;; only into the data folder. Without ffmpeg these three name a path that does
+;; not exist.
+(allow process-exec (literal (param "FFMPEG")))
+(allow file-read* (literal (param "FFMPEG")) (subpath (param "FFLIB1")) (subpath (param "FFLIB2")))
 ;; macOS's certificate verifier looks up the program's own folder before it
 ;; will check any TLS certificate. Metadata only (stat): no listing, no contents.
 (allow file-read-metadata (literal (param "DIR")))

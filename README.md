@@ -30,16 +30,16 @@ XCast finds the real video stream on the page and tells the TV to play it. The T
     <td align="center" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/img/popup-choose-dark.png">
-        <img src="docs/img/popup-choose-light.png" width="270" alt="Choose view: a TV picker, the video found on the page, and a Cast button">
+        <img src="docs/img/popup-choose-light.png" width="270" alt="Choose view: a TV picker, the videos found on the page listed by quality, type, codecs and sound, each with a copy-link button, the details of the picked video with the Sound line explained, and a Cast button">
       </picture>
-      <br><sub><b>Choose</b>: pick a TV and the video</sub>
+      <br><sub><b>Choose</b>: pick a TV and the video, see what it is</sub>
     </td>
     <td align="center" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/img/popup-playing-dark.png">
-        <img src="docs/img/popup-playing-light.png" width="270" alt="Now playing view: progress bar, transport buttons, volume, subtitle and audio pickers, and stats">
+        <img src="docs/img/popup-playing-light.png" width="270" alt="Now playing view: how the video travels from the site through this computer to the TV, progress bar, transport buttons, volume, the details of the cast with its converted sound explained, and stats">
       </picture>
-      <br><sub><b>Now playing</b>: a small remote</sub>
+      <br><sub><b>Now playing</b>: a remote, and what is being sent</sub>
     </td>
     <td align="center" valign="top">
       <picture>
@@ -75,9 +75,11 @@ Use Cast tab for Netflix and friends, for pages that are not a video, or where n
 - Keeps looking for about 30 seconds while the popup is open, because many players fetch the stream only once you press play. Once something is listed, the list is still refreshed for a minute (the real video often starts after an advert's) without disturbing your choice.
 - Players embedded from another site: asks for that one site, or never asks again with **Automatic on all sites**.
 - Knows where it cannot help: on sites with their own Cast button and on DRM services it says what to use instead.
+- Lists each stream by what it is, not by its address: quality (1080p, 720p, or the range an adaptive stream offers), type, codecs and sound layout. The helper reads that from the playlist or the first kilobytes of the file. The address is one click away to copy.
 
 **Casting**
-- **Direct** when the TV can fetch the stream itself, **relay** when it cannot (CORS, Referer, hotlink protection, cookies). A direct load that fails on the TV is retried through the relay once.
+- **Direct** when the TV can fetch the stream itself, **relay** when it cannot (CORS, Referer, hotlink protection, cookies). A direct load that fails on the TV, or stops with an error in its first seconds, is retried through the relay once.
+- **Sound the TV refuses is converted on the way.** Many TVs stop with a bare error on 5.1 or 7.1 sound in AAC. If you have `ffmpeg`, XCast converts just the sound to Dolby Digital 5.1 while casting; the picture is copied untouched. Without `ffmpeg` the popup says that this is the reason, and how to fix it. [More below](#sound-the-tv-refuses).
 - Starts where the page's player was. Pauses the page's player after the cast starts.
 - The connection to a TV you have used before is made when the popup opens, so Cast does not wait for the handshake. Nothing is started on the TV until you press Cast.
 - Site logins: your cookies are sent only if you say yes, per pair of page and video host, with a louder warning when the two differ.
@@ -90,7 +92,8 @@ Use Cast tab for Netflix and friends, for pages that are not a video, or where n
 - It answers at once: a click shows its effect immediately and the TV's report follows. Dragging the bar or the volume, or holding a key, sends the TV a few commands, not hundreds.
 - Keys: Space or K plays and pauses, Left/Right seek 10 s, Up/Down change the volume; on the progress bar also Page Up/Down (a minute) and Home.
 - **Subtitles and audio tracks** from the stream, picked in the popup.
-- The progress bar keeps moving between the TV's reports, and is right again when you reopen the popup.
+- The progress bar keeps moving between the TV's reports, and is right again when you reopen the popup. The helper asks the TV where it is every two seconds, and a picture that stands still while the TV waits for a slow site shows as buffering, with the clock stopped.
+- **Details of what is playing**, each with a line on what it means: how it is sent, resolution, codecs, sound layout, bitrate, size.
 - **Stats for this cast**: relay speed with a one-minute graph, stalls, start time, data relayed, read-ahead hit rate, retries, how quickly the site answers. In memory for the current cast only, never stored.
 - "Cast something else" without stopping what plays. When the video ends, the popup is back at the form.
 - Light and dark, keyboard operable, screen-reader labelled.
@@ -106,7 +109,7 @@ Use Cast tab for Netflix and friends, for pages that are not a video, or where n
 
 **Security**
 - The TV must prove it is a genuine Cast device (certificate chain to Google's Cast root), and the same one as last time (identity pinned on first use).
-- The helper runs in a macOS sandbox: it cannot read your files or start other programs (except `caffeinate`, which keeps the computer awake while relaying). It is built from source on your machine.
+- The helper runs in a macOS sandbox: it cannot read your files or start other programs (except `ffmpeg`, if you have it, for converting sound, and `caffeinate`, which keeps the computer awake while relaying). It is built from source on your machine.
 - The relay serves only the TV's address, only URLs the helper itself issued, only `GET`/`HEAD`, and only media: pages, JSON, scripts and error bodies are never handed out.
 - Upstream connections are checked at dial time, redirects and DNS rebinding included: no pivot into your LAN.
 - The extension's pages run under a strict Content Security Policy with Trusted Types; page-controlled and network-controlled strings are only ever shown as text.
@@ -189,11 +192,27 @@ flowchart TD
 
 So the pill can say "relayed" with the switch off. The switch means *always* relay; it does not mean relay *only* when on.
 
+### Sound the TV refuses
+
+A film with 5.1 sound in AAC is the usual reason for "TV stopped: error" right after a cast starts: the Cast player on many TVs plays AAC in stereo only. The same six channels as Dolby Digital (AC-3) play, and a sound bar gets real surround from them.
+
+So when the helper sees AAC with more than two channels (it reads that from the file's header before casting), and `ffmpeg` is installed, it:
+
+1. starts `ffmpeg`, inside the helper's own sandbox, reading the video through the relay,
+2. copies the picture as it is and re-encodes only the sound to Dolby Digital at 448 kbit/s,
+3. hands the TV the result as an HLS stream from the helper's data folder, deleted when the cast ends.
+
+What that costs: the cast is relayed (the computer stays awake), starts a few seconds later, and a jump to a part that is not converted yet takes a few seconds while `ffmpeg` starts again from there. The converted copy takes about as much disk space as the video until you stop. Only files (`.mp4`, `.m4v`, `.mov`) are converted, not HLS or DASH streams, and not with **Direct** forced.
+
+Without `ffmpeg`: `brew install ffmpeg`, then `./install.sh` again (the sandbox has to be told where it is).
+
 The longer version, with what has been tested and how: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
 ## Install (macOS)
 
 You need Google Chrome 116 or newer and [Go](https://go.dev/dl/) (`brew install go`). The helper is built from source on your computer, so there is no binary to trust.
+
+Optional: [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`), for videos with [surround sound the TV refuses](#sound-the-tv-refuses). The installer finds it and says so; install it later and run `./install.sh` again.
 
 ```sh
 git clone https://github.com/agkloop/chrome_xcast.git
@@ -251,7 +270,7 @@ Playing  0:00 / 1:34:00
 
 - It never picks a TV by itself, not even when it finds only one.
 - The command keeps running while the video plays, because the TV fetches the file from it. Ctrl-C or `q` stops the cast.
-- **Nothing is converted.** The TV plays `.mp4`, `.m4v`, `.mov`, `.webm`, `.mp3`, `.m4a` and `.aac`, and only with codecs it supports (H.264 video with AAC or MP3 audio is the safe choice; newer models play more). For an `.mkv` whose streams are already fine, remux without re-encoding: `ffmpeg -i in.mkv -c copy out.mp4`.
+- **The picture is never converted**, and the sound only when it is [AAC surround and you have ffmpeg](#sound-the-tv-refuses). The TV plays `.mp4`, `.m4v`, `.mov`, `.webm`, `.mp3`, `.m4a` and `.aac`, and only with codecs it supports (H.264 video with AAC or MP3 audio is the safe choice; newer models play more). For an `.mkv` whose streams are already fine, remux without re-encoding: `ffmpeg -i in.mkv -c copy out.mp4`.
 - It runs in the same sandbox as always, which may additionally read the one file you named, and nothing else. The extension cannot ask the helper for a local file at all.
 - Started from a terminal, it is usually the terminal app that macOS asks about local network access, and that has to be allowed under Privacy & Security > Local Network.
 
@@ -269,6 +288,7 @@ Playing  0:00 / 1:34:00
 | "Site needs your login" | The stream wants your cookies. Read what the link under the Cast button says, in particular when it warns that the video is on another host than the page. |
 | "This is NOT the TV used before" | The TV's identity changed. Only continue if you replaced or factory-reset it. |
 | "… serves this DASH stream from its top directory" | With your cookies in play, XCast refuses a relay grant that would cover the whole site. |
+| "TV stopped: error" right after the start | The TV's player gave up without saying why. Where XCast can tell, the popup says it: most often [5.1 sound in AAC](#sound-the-tv-refuses) without `ffmpeg` installed, or a picture codec (HEVC, AV1) the TV cannot decode. |
 | Playback stops to buffer | Open **Stats for this cast**. Direct, with stalls: the TV's own Wi-Fi or the site is too slow; put the TV on 5 GHz, near the router. Relayed: the video crosses Wi-Fi three times (router to computer, computer to router, router to TV); a cable on the computer fixes most of it, and turning off **Private relay** lets more sites play direct. |
 | No Subtitles picker | The picker lists the tracks the TV found *in the stream*. Subtitles a page adds on its own, outside the stream, are not carried over. |
 
@@ -328,7 +348,8 @@ for s in 16 32 48 128; do rsvg-convert -w $s -h $s docs/img/logo.svg -o extensio
 ## Known limits
 
 - **DRM streams won't work.** Netflix, Disney+, Prime and other Widevine-protected streams can't be cast this way. Use Chrome's built-in "Cast tab" for those.
-- **The TV has to be able to decode the stream.** Nothing is transcoded. A stream in a format or codec your TV does not play fails to load.
+- **The TV has to be able to decode the stream.** The picture is never transcoded. A stream in a format or codec your TV does not play fails to load. The one exception is [AAC surround sound](#sound-the-tv-refuses), converted with `ffmpeg` if you have it.
+- **A converted cast needs disk space**, about the size of the video, in the helper's data folder until the cast ends. A helper that is killed leaves it behind; the next one to start removes it.
 - **The proxy link between computer and TV is plain HTTP**, because the receiver does not trust local certificates.
 - **Same-user malware is out of scope.** Anything running as you can replace the helper binary or the native messaging manifest. The hardened runtime and the baked-in origin raise the bar; they do not remove this.
 - **Your cookies go only to media.** With cookies allowed, they are sent to playlists, manifests, segments and `.key` files, never to an address without a media file extension. A stream whose playlist or key address has no such extension and needs your login will not play.
