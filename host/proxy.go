@@ -87,6 +87,14 @@ type session struct {
 	ctx      context.Context // cancelled at revocation: stops background fetches
 	cancel   context.CancelFunc
 
+	// Sound conversion (convert.go). local is this computer's own address on
+	// the TV's network: ffmpeg, started by this helper, reads the source from
+	// there through the session's single-URL (or local file) tokens, and gets
+	// nothing else. conv is what the TV plays instead.
+	local  netip.Addr
+	convMu sync.Mutex
+	conv   *converter
+
 	seedMu sync.Mutex
 	seeds  map[string]seed // manifests the probe read, each handed out once
 }
@@ -115,8 +123,27 @@ func (s *session) takeSeed(target string) *seed {
 	return &sd
 }
 
+// converter returns what is converting this session's stream right now.
+func (s *session) converter() *converter {
+	s.convMu.Lock()
+	defer s.convMu.Unlock()
+	return s.conv
+}
+
+// setConverter replaces it and stops the one before.
+func (s *session) setConverter(c *converter) {
+	s.convMu.Lock()
+	old := s.conv
+	s.conv = c
+	s.convMu.Unlock()
+	if old != nil && old != c {
+		old.stop()
+	}
+}
+
 func (s *session) close() {
 	s.cancel()
+	s.setConverter(nil)
 	s.pf.clear()
 	if s.up != nil {
 		s.up.client.CloseIdleConnections()
@@ -226,14 +253,15 @@ func (p *proxy) serves(ip netip.Addr) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	for _, s := range p.sessions {
-		if s.device == ip {
+		if s.device == ip || (s.local.IsValid() && s.local == ip) {
 			return true
 		}
 	}
 	return false
 }
 
-// gateListener drops connections from anyone but the TV before HTTP parsing.
+// gateListener drops connections from anyone but the TV (and, while a stream
+// is being converted, this computer itself) before HTTP parsing.
 type gateListener struct {
 	net.Listener
 	p    *proxy
@@ -371,6 +399,21 @@ func (p *proxy) localURL(s *session) string {
 	return p.base + "/" + s.id + "/f/" + s.seal('f', s.file) + "/" + hintName(s.file)
 }
 
+// allowFeed lets this computer itself read the session's source: ffmpeg does,
+// while it converts the sound.
+func (p *proxy) allowFeed(s *session) {
+	p.mu.Lock()
+	s.local = p.local
+	p.mu.Unlock()
+}
+
+// convURL is what the TV plays while the sound is converted: the playlist in
+// the converter's folder. Its segments are named next to it; the token stands
+// for that one folder.
+func (p *proxy) convURL(s *session, c *converter) string {
+	return p.base + "/" + s.id + "/c/" + s.seal('c', c.name) + "/" + convPlaylist
+}
+
 func splitPath(r *http.Request) []string {
 	return strings.SplitN(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/", 4)
 }
@@ -429,7 +472,17 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ra, err := netip.ParseAddrPort(r.RemoteAddr)
 	// The Host check defeats DNS rebinding from anything that browses on the TV.
-	if s == nil || err != nil || ra.Addr().Unmap() != s.device || "http://"+r.Host != p.base {
+	if s == nil || err != nil || "http://"+r.Host != p.base {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	// The TV, or this helper's own converter, which may only read the source.
+	from := ra.Addr().Unmap()
+	tv := from == s.device
+	p.mu.RLock()
+	local := s.local
+	p.mu.RUnlock()
+	if feed := local.IsValid() && from == local && (parts[1] == "u" || parts[1] == "f"); !tv && !feed {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -457,6 +510,16 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodHead:
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if parts[1] == "c" {
+		c := s.converter()
+		if name, ok := s.open('c', parts[2]); !ok || c == nil || name != c.name || !tv {
+			http.NotFound(w, r)
+			return
+		}
+		s.touch()
+		c.serve(w, r, parts[3])
 		return
 	}
 	target, ok := s.resolve(r)

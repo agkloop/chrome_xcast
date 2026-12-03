@@ -701,7 +701,15 @@ func TestMain(m *testing.M) {
 	castRoots = x509.NewCertPool()
 	castRoots.AddCert(testRootCert)
 	awakeStart = func() func() { return func() {} } // no caffeinate from tests
-	os.Exit(m.Run())
+	// Nothing a test writes lands in the real data folder.
+	data, err := os.MkdirTemp("", "xcast-test")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XCAST_DATA", data)
+	code := m.Run()
+	os.RemoveAll(data)
+	os.Exit(code)
 }
 
 // newDeviceKey issues a device certificate under the test root; selfSigned
@@ -787,6 +795,11 @@ func fakeReceiver(t *testing.T, signWith *rsa.PrivateKey, deviceCert []byte) (ad
 				}
 				loads <- p
 				reply(m, map[string]any{"type": "MEDIA_STATUS", "requestId": rid, "status": []any{map[string]any{"mediaSessionId": 7, "playerState": "BUFFERING"}}})
+			case "SEEK":
+				loads <- p
+				reply(m, map[string]any{"type": "MEDIA_STATUS", "requestId": rid, "status": []any{map[string]any{"mediaSessionId": 7, "playerState": "PLAYING", "currentTime": p["currentTime"]}}})
+			case "STOP":
+				reply(m, map[string]any{"type": "RECEIVER_STATUS", "requestId": rid, "status": map[string]any{}})
 			case "PAUSE":
 				reply(m, map[string]any{"type": "MEDIA_STATUS", "requestId": rid, "status": []any{map[string]any{"mediaSessionId": 7, "playerState": "PAUSED"}}})
 			case "EDIT_TRACKS_INFO":
@@ -955,7 +968,7 @@ func TestCastLaunchLoadControl(t *testing.T) {
 		t.Fatalf("launch = %+v, %v", app, err)
 	}
 	plan := &mediaPlan{mode: "direct", contentID: "https://cdn.example/x.m3u8", mediaInfo: mediaInfo{contentType: ctHLS, fmp4: true}}
-	msid, err := cc.load(ctx, app, plan.loadMedia("Title"), 42)
+	msid, err := cc.load(ctx, app, plan.loadMedia("Title"), 42, false)
 	if err != nil || msid != 7 {
 		t.Fatalf("load = %d, %v", msid, err)
 	}

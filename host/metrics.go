@@ -38,6 +38,22 @@ func newCastMetrics(mode string) *castMetrics {
 	return &castMetrics{mode: mode, started: now, lastSample: now}
 }
 
+func (m *castMetrics) setMode(mode string) {
+	m.mu.Lock()
+	m.mode = mode
+	m.mu.Unlock()
+}
+
+// relayed says whether the TV reads this cast from this computer.
+func (m *castMetrics) relayed() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mode == "proxy"
+}
+
 func (m *castMetrics) noteTTFB(d time.Duration) {
 	if m == nil {
 		return

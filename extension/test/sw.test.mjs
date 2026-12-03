@@ -150,9 +150,14 @@ test('a helper that is older than the extension is reported to the popup', async
 
   let sw = await casting();
   assert.ok(hello(sw), 'asked on connect');
-  sw.host({ id: hello(sw).id, ok: true, proto: 1 });
+  sw.host({ id: hello(sw).id, ok: true, proto: 2 });
   await settle();
   assert.equal(outdated(sw), 0, 'a current helper is not news');
+
+  sw = await casting(); // one from before probes and stream details
+  sw.host({ id: hello(sw).id, ok: true, proto: 1 });
+  await settle();
+  assert.equal(outdated(sw), 1, 'the version before this one');
 
   sw = await casting(); // a helper from before the question existed
   sw.host({ id: hello(sw).id, ok: false, code: 'BAD_REQUEST', error: 'unknown request type' });
@@ -163,4 +168,90 @@ test('a helper that is older than the extension is reported to the popup', async
   sw.host({ id: hello(sw).id, ok: true, proto: 0 });
   await settle();
   assert.equal(outdated(sw), 1, 'an answer below what the extension needs');
+});
+
+// What a stream is made of (picture size, formats) is asked of the helper
+// without casting anything.
+test('a probe is passed to the helper and its answer back', async () => {
+  const sw = load();
+  const media = { url: 'https://cdn.example/film.mp4', referer: 'https://example.com/watch' };
+  const asked = sw.ask({ cmd: 'probe', media });
+  await settle();
+  const sent = sw.posted.find((m) => m.type === 'probe');
+  assert.deepEqual(sent.media, media);
+  assert.equal(sent.device, undefined, 'no TV is involved');
+  sw.host({ id: sent.id, ok: true, info: { kind: 'file', height: 1080 } });
+  const answer = await asked;
+  assert.equal(answer.ok, true);
+  assert.equal(answer.info.height, 1080);
+  assert.equal((await sw.ask({ cmd: 'state' })).active, false, 'looking is not casting');
+});
+
+test('a probe the helper refuses is an error, not a hang', async () => {
+  const sw = load();
+  const asked = sw.ask({ cmd: 'probe', media: { url: 'https://cdn.example/film.mp4' } });
+  await settle();
+  sw.host({ id: sw.posted.find((m) => m.type === 'probe').id, ok: false, code: 'BAD_REQUEST', error: 'unknown request type' });
+  const answer = await asked;
+  assert.equal(answer.ok, false);
+  assert.equal(answer.code, 'BAD_REQUEST');
+});
+
+// How a cast travels and what is in it: said in the answer to the cast, kept
+// for a popup opened later, replaced when the helper loads the video another
+// way, gone with the cast.
+test('the stream details of a cast are kept for the popup', async () => {
+  const sw = load();
+  const cast = sw.ask({ cmd: 'cast', device: {}, media: {} });
+  await settle();
+  sw.host({ id: sw.posted.find((m) => m.type === 'cast').id, ok: true, mode: 'direct', stream: { kind: 'file', height: 800, converted: false } });
+  assert.equal((await cast).stream.height, 800, 'the popup that cast gets them at once');
+
+  let state = await sw.ask({ cmd: 'state' });
+  assert.equal(state.mode, 'direct');
+  assert.equal(state.stream.height, 800);
+
+  // The TV gave up on fetching it itself: the helper went through the relay.
+  sw.host({ type: 'stream', mode: 'proxy', stream: { kind: 'file', height: 800, converted: true } });
+  state = await sw.ask({ cmd: 'state' });
+  assert.equal(state.mode, 'proxy');
+  assert.equal(state.stream.converted, true);
+  assert.equal(sw.sent.at(-1).type, 'stream', 'an open popup is told');
+
+  sw.host({ type: 'disconnected' });
+  state = await sw.ask({ cmd: 'state' });
+  assert.equal(state.mode, '');
+  assert.equal(state.stream, null);
+});
+
+test('a new cast does not inherit the details of the one before', async () => {
+  const sw = load();
+  const answer = async (reply) => {
+    const before = sw.posted.filter((m) => m.type === 'cast').length;
+    const cast = sw.ask({ cmd: 'cast', device: {}, media: {} });
+    await settle();
+    sw.host({ id: sw.posted.filter((m) => m.type === 'cast')[before].id, ok: true, ...reply });
+    await cast;
+  };
+  await answer({ mode: 'proxy', stream: { kind: 'hls', heights: [1080, 720] } });
+  await answer({ mode: 'direct' }); // say, an older helper: no details at all
+  const state = await sw.ask({ cmd: 'state' });
+  assert.equal(state.mode, 'direct');
+  assert.equal(state.stream, null);
+});
+
+test('a stalled report reaches the popup as it is, with its hint', async () => {
+  const sw = await casting();
+  sw.host({ type: 'media', state: 'BUFFERING', stalled: true, currentTime: 40, idleReason: '', duration: 600 });
+  let { media } = await sw.ask({ cmd: 'state' });
+  assert.equal(media.state, 'BUFFERING');
+  assert.equal(media.stalled, true);
+
+  sw.host({ type: 'media', state: 'PLAYING', currentTime: 41, idleReason: '' });
+  ({ media } = await sw.ask({ cmd: 'state' }));
+  assert.equal(media.stalled, undefined, 'not carried over to the next report');
+
+  sw.host({ type: 'media', state: 'IDLE', currentTime: 0, idleReason: 'ERROR', hint: 'Install ffmpeg' });
+  ({ media } = await sw.ask({ cmd: 'state' }));
+  assert.equal(media.hint, 'Install ffmpeg');
 });

@@ -52,6 +52,11 @@
       <div class="label" id="streamsLabel">Video on this page</div>
       <ul id="streams"></ul>
       <button id="grantSite" type="button" class="link" hidden></button>
+      <details id="about" class="sheet" hidden>
+        <summary>About this video</summary>
+        <p class="hint sheet-hint">Open a line to read what it means.</p>
+        <ul id="aboutRows" class="specs"></ul>
+      </details>
     </div>
 
     <button id="cast" type="button" class="primary" disabled>Cast</button>
@@ -62,8 +67,24 @@
   <section id="controls" class="view" aria-label="Now playing" hidden>
     <div class="np-head">
       <span id="tvName" class="tv-name">TV</span>
-      <span id="pill" class="pill"><span class="dot" aria-hidden="true"></span><span id="pillText">Starting</span></span>
+      <span id="pill" class="pill" role="status"><span class="dot" aria-hidden="true"></span><span id="pillText">Starting</span></span>
     </div>
+
+    <div id="route" class="route" aria-hidden="true" hidden>
+      <div class="route-line">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5s1.3-6.1 3.9-8.5z"/></svg>
+        <span class="wire"></span>
+        <svg id="routeMacIcon" class="icon via" viewBox="0 0 24 24"><rect x="5" y="5.5" width="14" height="10" rx="1.5"/><path d="M2.5 19h19"/></svg>
+        <span id="routeWire2" class="wire"></span>
+        <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="1.5"/><path d="M8.5 20.5h7"/></svg>
+      </div>
+      <div class="route-names">
+        <span id="routeSite">Site</span>
+        <span id="routeMac" class="via"></span>
+        <span>TV</span>
+      </div>
+    </div>
+    <p id="routeText" class="sr-only"></p>
 
     <div class="seek">
       <div id="progress" class="progress" role="slider" tabindex="0" aria-label="Playback position" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="--:--" aria-disabled="true">
@@ -112,6 +133,12 @@
         <select id="audio"></select>
       </div>
     </div>
+
+    <details id="castInfo" class="sheet" open>
+      <summary>About this cast</summary>
+      <p class="hint sheet-hint">Open a line to read what it means.</p>
+      <ul id="castRows" class="specs"></ul>
+    </details>
 
     <details id="metrics" open>
       <summary>Stats for this cast</summary>

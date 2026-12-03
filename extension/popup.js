@@ -1,5 +1,25 @@
+import { cleanInfo, describeMetrics, describeStream, fmtClock as fmt, guessQuality, positionAt, qualityOf, queue, routeOf, summarize, urlKey } from './lib.js';
+
 const $ = (id) => document.getElementById(id);
-const state = { tab: null, streams: [], picked: 0, devices: new Map(), media: null, grant: null, action: null, allowLocal: new Set(), casting: false, tvName: '', mode: '' };
+const state = {
+  tab: null,
+  streams: [],
+  picked: 0,
+  devices: new Map(),
+  media: null,
+  grant: null,
+  action: null,
+  allowLocal: new Set(),
+  casting: false,
+  tvName: '',
+  mode: '',
+  stream: null, // what the helper found in the video that is playing
+  site: '', // host the playing video comes from
+  privateRelay: false,
+  rows: new Map(), // url -> the elements of its row in the list
+  probes: new Map(), // url -> what the helper found in it (null: nothing)
+  probing: new Set(),
+};
 
 // Runs inside the page (each frame). Must be self-contained: it is serialized.
 function detect() {
@@ -17,14 +37,16 @@ function detect() {
     }
   };
   const TYPE = /mpegurl|dash\+xml|^video\//i;
-  const add = (url, how, type = '') => {
+  // hint: what the page itself knows about the picture (the size the player
+  // decoded, or the name its quality menu gives this source).
+  const add = (url, how, type = '', hint = {}) => {
     if (typeof url !== 'string' || seen.has(url) || out.length >= 40) return;
     const u = parse(url);
     // A network entry counts as video by its path, or by its response type
     // (playlists are often served from extension-less addresses).
     if (!u || (how === 'net' && !MEDIA.test(u.pathname) && !TYPE.test(type))) return;
     seen.add(url);
-    out.push({ url: u.href, how });
+    out.push({ url: u.href, how, w: hint.w || 0, h: hint.h || 0, label: typeof hint.label === 'string' ? hint.label.slice(0, 64) : '' });
   };
   // Players built as web components keep their <video> in a shadow root.
   const videos = [];
@@ -36,10 +58,13 @@ function detect() {
   walk(document, 0);
   let video = null;
   for (const v of videos) {
-    add(v.currentSrc || v.src, 'video');
-    for (const s of v.querySelectorAll('source')) add(s.src, 'video');
+    add(v.currentSrc || v.src, 'video', '', { w: v.videoWidth, h: v.videoHeight });
+    for (const s of v.querySelectorAll('source')) {
+      const label = ['label', 'size', 'res', 'data-quality', 'data-res', 'title'].map((a) => s.getAttribute(a)).find(Boolean);
+      add(s.src, 'video', '', { label });
+    }
     const area = v.clientWidth * v.clientHeight;
-    if (!video || area > video.area) video = { area, currentTime: v.currentTime || 0, duration: v.duration || 0 };
+    if (!video || area > video.area) video = { area, currentTime: v.currentTime || 0, duration: v.duration || 0, w: v.videoWidth || 0, h: v.videoHeight || 0 };
   }
   // MSE players expose only blob: URLs; the real manifest shows up here. A
   // busy page has thousands of entries: only the likely ones are parsed (the
@@ -76,13 +101,6 @@ function siteAdvice(tabUrl) {
   if (on(OWN_CAST)) return `${host} has its own Cast button. Use the Cast icon in its player, or Chrome's menu > Cast: the TV's own app then plays it in full quality.`;
   if (on(DRM)) return `${host} streams are DRM-protected, so XCast cannot cast them. Use the site's own Cast button, or Chrome's menu > Cast > Cast tab.`;
   return '';
-}
-
-function kindOf(url) {
-  const p = new URL(url).pathname.toLowerCase();
-  if (p.endsWith('.m3u8')) return 'HLS';
-  if (p.endsWith('.mpd')) return 'DASH';
-  return 'FILE';
 }
 
 function score(s, order) {
@@ -123,7 +141,11 @@ function castEnded() {
   state.casting = false;
   state.media = state.seeking = state.scrub = null;
   $('progress').classList.remove('scrubbing');
-  state.tvName = state.mode = '';
+  state.tvName = state.mode = state.site = '';
+  state.stream = null;
+  state.privateRelay = false;
+  // Nothing about a cast outlives it, not even in Chrome's session memory.
+  chrome.storage.session.remove('castNote').catch(() => {});
   setView('choose');
   showPlayer();
 }
@@ -168,7 +190,13 @@ async function scan() {
       iframeOrigins.push(...result.iframes);
       for (const s of result.streams) {
         new URL(s.url); // throws on anything unparsable: skip that frame, not the scan
-        all.push({ url: s.url, how: s.how, frameId, frameUrl: String(result.frameUrl).slice(0, 4096), video: result.video });
+        // A guess at the quality, from what the page knows: a number, never
+        // the page's own words. A player that feeds the video through script
+        // shows only what it is decoding right now, which stands in for its
+        // playlist until the helper has read that.
+        const manifest = /\.(m3u8|mpd)$/i.test(new URL(s.url).pathname);
+        const guess = guessQuality({ url: s.url, label: s.label, width: s.w, height: s.h }) || (manifest ? qualityOf(result.video?.w, result.video?.h) : 0);
+        all.push({ url: s.url, how: s.how, frameId, frameUrl: String(result.frameUrl).slice(0, 4096), video: result.video, guess });
       }
     } catch {}
   }
@@ -216,44 +244,196 @@ function rescan() {
   else scan().catch(() => {});
 }
 
+// ---- the list of videos ----
+const SVG = 'http://www.w3.org/2000/svg';
+function icon(shapes) {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of shapes) {
+    const el = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    svg.append(el);
+  }
+  return svg;
+}
+const ICON_COPY = [
+  ['rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }],
+  ['path', { d: 'M5 15V6a2 2 0 0 1 2-2h9' }],
+];
+const ICON_DONE = [['path', { d: 'M5 12.5l4.5 4.5L19 7.5' }]];
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+};
+
+// A row names a video by what it is, not by where it is: the address is long
+// and says little. It stays one click away (the copy button) and in the
+// row's tooltip.
 function renderStreams(emptyText) {
   // Rescans mostly find what is already shown: leave the list (and the focus
   // inside it) alone then.
   const key = JSON.stringify([state.streams.map((s) => s.url), emptyText]);
-  if (key === state.streamsKey) return updateCastButton();
+  if (key === state.streamsKey) {
+    paintRows();
+    return updateCastButton();
+  }
   state.streamsKey = key;
   const ul = $('streams');
   ul.replaceChildren();
-  if (!state.streams.length) {
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = emptyText;
-    ul.append(li);
-  }
+  state.rows = new Map();
+  if (!state.streams.length) ul.append(el('li', 'empty', emptyText));
   state.streams.forEach((s, i) => {
-    const li = document.createElement('li');
-    const label = document.createElement('label');
-    const input = document.createElement('input');
+    const li = el('li');
+    const label = el('label');
+    const input = el('input');
     input.type = 'radio';
     input.name = 'stream';
     input.checked = i === state.picked;
     input.addEventListener('change', () => {
       state.picked = i;
       state.userPicked = true;
+      showAbout();
     });
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.textContent = kindOf(s.url);
-    const text = document.createElement('span');
-    text.className = 'url';
-    const u = new URL(s.url);
-    text.textContent = `${u.host} …/${u.pathname.split('/').pop()}`;
+    const row = { quality: el('span', 'quality'), type: el('span', 'type'), facts: el('span', 'facts'), shape: el('span', 'shape'), warn: el('span', 'warn') };
+    const head = el('span', 'head');
+    head.append(row.type, row.facts);
+    const main = el('span', 'main');
+    main.append(head, row.shape, row.warn);
     label.title = s.url;
-    label.append(input, badge, text);
-    li.append(label);
+    label.append(input, row.quality, main);
+    const copy = el('button', 'icon-btn copy');
+    copy.type = 'button';
+    copy.title = 'Copy link';
+    copy.setAttribute('aria-label', `Copy the link to video ${i + 1}, from ${new URL(s.url).host}`);
+    copy.append(icon(ICON_COPY));
+    copy.addEventListener('click', () => copyLink(s.url, copy));
+    li.append(label, copy);
     ul.append(li);
+    state.rows.set(s.url, row);
   });
+  paintRows();
   updateCastButton();
+  probeSome();
+}
+
+// Fills the rows with what is known by now. Called again when the helper has
+// looked into a stream: only texts change, the rows themselves stay.
+function paintRows() {
+  for (const s of state.streams) {
+    const row = state.rows.get(s.url);
+    if (!row) continue;
+    const info = state.probes.get(s.url) || null;
+    const sum = summarize(s.url, info, s.guess);
+    // A guess is marked as one until the helper has read the real size.
+    row.quality.textContent = sum.quality ? (sum.exact || sum.quality === 'Audio' ? sum.quality : `~${sum.quality}`) : state.probes.has(s.url) ? '–' : '···';
+    row.quality.title = sum.exact ? 'Read from the video itself' : sum.quality ? 'A guess from the page; XCast is checking' : state.probes.has(s.url) ? 'Quality unknown' : 'Checking the quality';
+    row.quality.classList.toggle('guess', !sum.exact);
+    row.type.textContent = sum.type;
+    row.facts.textContent = sum.facts.join(', ');
+    // Where it is from comes last: it is the part that may be cut short.
+    row.shape.textContent = [...sum.shape, new URL(s.url).hostname].join(', ');
+    row.warn.textContent = sum.warn;
+    row.warn.hidden = !sum.warn;
+    row.warn.dataset.kind = info?.convert === 'audio' && !info.ffmpeg ? 'warn' : 'note';
+  }
+  showAbout();
+}
+
+// The explained details of the picked video, once the helper has read it.
+function showAbout() {
+  const s = state.streams[state.picked];
+  const rows = describeStream((s && state.probes.get(s.url)) || null);
+  $('about').hidden = !rows.length;
+  renderSpecs($('aboutRows'), rows);
+}
+
+// A list of facts, each a line that opens to say what it means. Rebuilt only
+// when a fact changes, and what the user had opened stays open.
+const specKeys = new WeakMap();
+function renderSpecs(ul, rows) {
+  const key = JSON.stringify(rows);
+  if (specKeys.get(ul) === key) return;
+  specKeys.set(ul, key);
+  const had = new Set([...ul.querySelectorAll('details')].map((d) => `${d.dataset.key}:${d.dataset.flag || ''}`));
+  const focused = ul.contains(document.activeElement) ? document.activeElement.closest('details')?.dataset.key : null;
+  const open = new Set([...ul.querySelectorAll('details[open]')].map((d) => d.dataset.key));
+  ul.replaceChildren(
+    ...rows.map((r) => {
+      const d = el('details', 'spec');
+      d.dataset.key = r.key;
+      if (r.flag) d.dataset.flag = r.flag;
+      // A line that is new and matters (how the video travels, sound the TV
+      // may refuse) explains itself without being asked.
+      d.open = open.has(r.key) || (!had.has(`${r.key}:${r.flag}`) && r.open === true);
+      const summary = el('summary');
+      summary.append(el('span', 'term', r.term), el('span', 'value', r.value));
+      d.append(summary, el('p', 'why', r.why));
+      const li = el('li');
+      li.append(d);
+      return li;
+    }),
+  );
+  // Keyboard users: a rebuilt list does not drop the focus they had in it.
+  if (focused) ul.querySelector(`details[data-key="${CSS.escape(focused)}"] summary`)?.focus();
+}
+
+async function copyLink(url, button) {
+  try {
+    await navigator.clipboard.writeText(url);
+    setStatus('Link copied', 'ok');
+    button.replaceChildren(icon(ICON_DONE));
+    button.dataset.done = '1';
+    clearTimeout(button.timer);
+    button.timer = setTimeout(() => {
+      button.replaceChildren(icon(ICON_COPY));
+      delete button.dataset.done;
+    }, 1600);
+  } catch {
+    setStatus('Chrome did not allow copying. The link is in the row\'s tooltip.', 'err');
+  }
+}
+
+// Asks the helper what is in the listed videos: the first few, two at a time
+// (the helper serves only a handful of requests at once, and finding TVs
+// shares that budget). A video it cannot read keeps the page's guess.
+const PROBE_ROWS = 6;
+const PROBE_TTL = 3 * 60_000;
+const probeSlot = queue(2);
+function probeSome() {
+  if ($('choose').hidden) return;
+  for (const s of state.streams.slice(0, PROBE_ROWS)) {
+    if (state.probes.has(s.url) || state.probing.has(s.url)) continue;
+    state.probing.add(s.url);
+    probeSlot(() => probe(s)).then((info) => {
+      state.probing.delete(s.url);
+      state.probes.set(s.url, info || null);
+      paintRows();
+    });
+  }
+}
+
+// Answers are kept for a few minutes, in memory that Chrome clears when it
+// closes, under a hash: reopening the popup does not ask the site again, and
+// the address is written nowhere.
+async function probe(s) {
+  const key = await urlKey(s.url);
+  const { probes = {} } = await chrome.storage.session.get('probes');
+  const kept = probes[key];
+  if (kept && Date.now() - kept.at < PROBE_TTL) return cleanInfo(kept.info);
+  const media = { url: s.url, referer: s.frameUrl, userAgent: navigator.userAgent };
+  if (state.allowLocal.has(s.url)) media.allowLocal = true;
+  const info = cleanInfo((await send({ cmd: 'probe', media })).info);
+  if (info) {
+    const { probes: now = {} } = await chrome.storage.session.get('probes');
+    now[key] = { info, at: Date.now() };
+    const newest = Object.entries(now).sort((a, b) => b[1].at - a[1].at).slice(0, 30);
+    await chrome.storage.session.set({ probes: Object.fromEntries(newest) });
+  }
+  return info;
 }
 
 function renderDevices() {
@@ -389,10 +569,16 @@ async function cast() {
     const r = await send({ cmd: 'cast', device: { id: d.id, host: d.host, port: d.port }, media });
     d.known = true;
     chrome.storage.local.set({ lastDevice: d.id }).catch(() => {});
-    setStatus(r.mode === 'direct' ? 'Playing on TV' : 'Playing on TV (relayed)', 'ok');
     state.casting = true;
     state.tvName = d.name;
     state.mode = r.mode;
+    state.stream = cleanInfo(r.stream);
+    state.site = hostOf(s.url);
+    state.privateRelay = media.mode === 'proxy';
+    setStatus(castText(), 'ok');
+    // For a popup opened later: the helper knows how the video travels, but
+    // not which site it is from or whether Private relay was asked for.
+    chrome.storage.session.set({ castNote: { site: state.site, privateRelay: state.privateRelay } }).catch(() => {});
     setView('playing');
     showPlayer();
     chrome.scripting
@@ -432,6 +618,8 @@ async function cast() {
     setBusy(false);
   }
 }
+
+const castText = () => ({ direct: 'Playing on TV', convert: 'Playing on TV, relayed with its sound converted' })[routeOf({ mode: state.mode, converted: state.stream?.converted }).key] || 'Playing on TV, relayed';
 
 // A cast is being set up: this can take a few seconds (the TV starts its
 // player, the helper probes the stream).
@@ -543,35 +731,7 @@ function stop() {
   send({ cmd: 'control', action: 'stop', value: 0 }).catch((e) => setStatus(`Stopped here, but the TV did not confirm: ${e.message}`, 'err'));
 }
 
-const fmt = (t) => {
-  if (!Number.isFinite(t) || t < 0) return '--:--';
-  const s = Math.floor(t % 60).toString().padStart(2, '0');
-  const m = Math.floor(t / 60) % 60;
-  const h = Math.floor(t / 3600);
-  return h ? `${h}:${m.toString().padStart(2, '0')}:${s}` : `${m}:${s}`;
-};
-
 // ---- stats for the running cast (helper sends one snapshot a second) ----
-const fmtBytes = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.round(n / 1e3)} KB`);
-const fmtSecs = (ms) => `${(ms / 1000).toFixed(1)} s`;
-
-// Pure: turns a snapshot into the texts on screen (kept separate so it can be tested).
-function describeMetrics(m) {
-  const relayed = m.mode === 'proxy';
-  const stallTime = m.stalls ? ` (${fmtSecs(m.stallMs)})` : '';
-  const hit = m.segments > 0 ? ` · read-ahead ${Math.round((100 * m.prefetchHits) / m.segments)}%` : '';
-  const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  const trouble = m.retries || m.errors ? ` · ${count(m.retries, 'retry').replace('retrys', 'retries')}, ${count(m.errors, 'error')}` : '';
-  return {
-    speed: relayed ? `${m.mbps.toFixed(1)} Mbps` : '–',
-    stalls: `${m.stalls}${stallTime}`,
-    start: Number.isFinite(m.startMs) ? fmtSecs(m.startMs) : '–',
-    totals: relayed
-      ? `Relayed ${fmtBytes(m.bytes)}${hit}${trouble} · site answers in ${Math.round(m.ttfbMs)} ms`
-      : 'Direct: the TV fetches the video itself, so there is no relay traffic to measure.',
-  };
-}
-
 let sparkLine = null;
 function drawSpark(values) {
   if (!sparkLine?.isConnected) {
@@ -611,16 +771,15 @@ function resetMetrics() {
   $('spark').replaceChildren();
 }
 
-const STATE_TEXT = new Map([['PLAYING', 'Playing'], ['PAUSED', 'Paused'], ['BUFFERING', 'Buffering'], ['IDLE', 'Idle']]);
+const STATE_TEXT = new Map([['PLAYING', 'Playing'], ['PAUSED', 'Paused'], ['BUFFERING', 'Buffering…'], ['IDLE', 'Idle']]);
 
-// The TV reports its position only when something changes. While it plays,
-// the time since that report (dated by the service worker) is added. NaN:
-// no position reported yet.
-function positionNow(m, total) {
-  if (!Number.isFinite(m.currentTime)) return NaN;
-  const since = m.state === 'PLAYING' && Number.isFinite(m.at) ? Math.max(Date.now() - m.at, 0) / 1000 : 0;
-  return Math.min(Math.max(m.currentTime + since, 0), total || Infinity);
-}
+// Where playback is now: the TV's last report plus the time since (dated by
+// the service worker), but only while that report says the TV is playing. A
+// current helper reports every couple of seconds; when its reports stop
+// coming, the clock stops too instead of running off on its own. NaN: no
+// position reported yet.
+const REPORT_FRESH = 8000;
+const positionNow = (m, total) => positionAt(m, total, Date.now(), state.stream ? REPORT_FRESH : 0);
 
 // No duration: a live stream (or not known yet).
 const duration = (m) => (m?.duration > 0 && Number.isFinite(m.duration) ? m.duration : 0);
@@ -635,11 +794,38 @@ function showPlayer() {
   $('playPause').setAttribute('aria-label', paused ? 'Play' : 'Pause');
 
   const text = m.idleReason === 'FINISHED' ? 'Finished' : STATE_TEXT.get(m.state) || 'Starting';
-  const mode = state.mode === 'proxy' ? 'relayed' : state.mode === 'direct' ? 'direct' : '';
-  $('pill').dataset.state = STATE_TEXT.has(m.state) ? m.state.toLowerCase() : '';
-  $('pillText').textContent = mode ? `${text} · ${mode}` : text;
+  const flow = STATE_TEXT.has(m.state) ? m.state.toLowerCase() : '';
+  $('pill').dataset.state = flow;
+  if ($('pillText').textContent !== text) $('pillText').textContent = text; // announced only when it changes
+  showRoute(flow);
+  renderSpecs($('castRows'), state.mode ? describeStream(state.stream, { mode: state.mode, privateRelay: state.privateRelay }) : []);
+  $('castInfo').hidden = !state.mode;
   showProgress();
   showTracks(m);
+}
+
+// The path the video takes, drawn as it is: from the site straight to the
+// TV, or through this computer. The line moves while the TV plays and stands
+// still while it waits.
+function showRoute(flow) {
+  const route = routeOf({ mode: state.mode, privateRelay: state.privateRelay, converted: state.stream?.converted });
+  const site = state.site || 'the site';
+  $('route').hidden = !route.key;
+  $('route').dataset.route = route.key;
+  $('route').dataset.flow = flow;
+  $('routeMac').hidden = $('routeWire2').hidden = !route.via;
+  $('routeMacIcon').toggleAttribute('hidden', !route.via); // an attribute: <svg> has no `hidden` property
+  // The host's name without its port: the line is short, and the full
+  // address is one click away in the list.
+  $('routeSite').textContent = state.site.replace(/:\d+$/, '') || 'Site';
+  $('routeSite').title = state.site;
+  $('routeMac').textContent = route.key === 'convert' ? 'Converts sound' : route.key === 'private' ? 'Private relay' : 'Relays';
+  const text = !route.key
+    ? ''
+    : route.via
+      ? `${route.label}: from ${site} through this computer to the TV.`
+      : `Direct: the TV fetches the video from ${site} itself.`;
+  if ($('routeText').textContent !== text) $('routeText').textContent = text;
 }
 
 // The bar and the clock: all that changes between two reports from the TV.
@@ -700,9 +886,14 @@ function showMedia(m) {
     // Over for the service worker too: a remote for nothing helps nobody, so
     // back to the form, where the next cast starts.
     castEnded();
-    setStatus(m.idleReason === 'FINISHED' ? 'Finished' : `TV stopped: ${m.idleReason.toLowerCase()}`, m.idleReason === 'ERROR' ? 'err' : '');
+    // The helper may know why (say, sound the TV cannot decode) and what to do.
+    const hint = typeof m.hint === 'string' ? m.hint.slice(0, 400) : '';
+    setStatus(m.idleReason === 'FINISHED' ? 'Finished' : hint || `TV stopped: ${m.idleReason.toLowerCase()}`, m.idleReason === 'ERROR' ? 'err' : '');
     return;
   }
+  // The TV says it plays, the helper sees its position standing still: it is
+  // loading. Shown as buffering, and the clock waits (see positionAt).
+  if (m.stalled === true && m.state === 'PLAYING') m = { ...m, state: 'BUFFERING' };
   state.media = state.seeking == null ? m : { ...m, currentTime: state.seeking };
   showPlayer();
 }
@@ -720,6 +911,16 @@ chrome.runtime.onMessage.addListener((m, sender) => {
     if (Date.now() - volumeTouched > 1000) showVolume(m.level);
   } else if (m.type === 'metrics') {
     showMetrics(m);
+  } else if (m.type === 'stream' && typeof m.mode === 'string') {
+    // The helper loaded the video another way (through the relay, after the
+    // TV gave up on fetching it itself).
+    const was = state.mode;
+    state.mode = m.mode;
+    state.stream = cleanInfo(m.stream);
+    if (state.casting) {
+      if (was === 'direct' && m.mode === 'proxy') setStatus('The TV could not fetch this video itself, so it is now relayed through this computer.', 'ok');
+      showPlayer();
+    }
   } else if (m.type === 'helper' && m.outdated === true) {
     setStatus('The helper is older than this extension. Run install.sh again to update it.', 'err');
   } else if (m.type === 'disconnected') {
@@ -820,7 +1021,18 @@ $('gear').addEventListener('click', () => {
 });
 $('subs').addEventListener('change', pickTracks);
 $('audio').addEventListener('change', pickTracks);
-$('castOther').addEventListener('click', () => setView('choose'));
+$('castOther').addEventListener('click', () => {
+  setView('choose');
+  probeSome();
+});
+chrome.storage.local.get('aboutOpen').then(({ aboutOpen }) => {
+  $('about').open = aboutOpen === true;
+  $('about').addEventListener('toggle', () => chrome.storage.local.set({ aboutOpen: $('about').open }));
+});
+chrome.storage.local.get('castInfoOpen').then(({ castInfoOpen }) => {
+  if (castInfoOpen === false) $('castInfo').open = false;
+  $('castInfo').addEventListener('toggle', () => chrome.storage.local.set({ castInfoOpen: $('castInfo').open }));
+});
 $('backToPlaying').addEventListener('click', () => setView('playing'));
 // Asks Chrome for site access. Must be called straight from a click: Chrome
 // only accepts the request during the click itself, so it goes first, before
@@ -896,10 +1108,16 @@ loadDevices();
 discover();
 scan().catch(() => renderStreams('XCast cannot read this page.'));
 send({ cmd: 'state' })
-  .then((r) => {
+  .then(async (r) => {
     if (r.active) {
       state.casting = true;
+      if (typeof r.mode === 'string') state.mode = r.mode;
+      state.stream = cleanInfo(r.stream);
+      const { castNote } = await chrome.storage.session.get('castNote').catch(() => ({}));
+      if (typeof castNote?.site === 'string') state.site = castNote.site.slice(0, 255);
+      state.privateRelay = castNote?.privateRelay === true;
       setView('playing');
+      showPlayer();
     }
     if (r.active && r.media) showMedia(r.media);
     if (typeof r.volume?.level === 'number') showVolume(r.volume.level);

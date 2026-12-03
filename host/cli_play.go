@@ -99,7 +99,7 @@ func cliPlay(args []string) {
 
 	fmt.Printf("Connecting to %s…\n", d.Name)
 	ctx, cancel = context.WithTimeout(context.Background(), 75*time.Second)
-	_, err = h.dispatch(ctx, request{
+	res, err := h.dispatch(ctx, request{
 		Type:   "cast",
 		Device: &deviceRef{ID: d.ID, Name: d.Name, Host: d.Host, Port: d.Port},
 		Media:  &mediaReq{file: file, Title: *title, CurrentTime: start},
@@ -109,7 +109,11 @@ func cliPlay(args []string) {
 		h.shutdown()
 		log.Fatal(err)
 	}
-	fmt.Printf("Playing %s on %s. Keep this running: the TV gets the video from here.\n%s\n", filepath.Base(fs.Arg(0)), d.Name, playKeys)
+	fmt.Printf("Playing %s on %s. Keep this running: the TV gets the video from here.\n", filepath.Base(fs.Arg(0)), d.Name)
+	if si, _ := res["stream"].(*streamInfo); si != nil && si.Converted {
+		fmt.Printf("Its sound (AAC %s) is converted to Dolby Digital on the way: this TV's player refuses it otherwise.\n", channelLayout(si.Channels))
+	}
+	fmt.Println(playKeys)
 
 	lines := make(chan string)
 	go func() {
@@ -145,7 +149,12 @@ func cliPlay(args []string) {
 				pos, _ := ev["currentTime"].(float64)
 				total, _ := ev["duration"].(float64)
 				if reason, _ := ev["idleReason"].(string); s == "IDLE" && reason != "" {
-					fmt.Println(map[string]string{"FINISHED": "Finished.", "ERROR": "The TV could not play this file. It may be in a format or codec it does not support."}[reason])
+					msg := map[string]string{"FINISHED": "Finished.", "ERROR": "The TV could not play this file. It may be in a format or codec it does not support."}[reason]
+					// The helper's own explanation, where it has one.
+					if hint, _ := ev["hint"].(string); hint != "" && reason == "ERROR" {
+						msg = cleanLabel(hint, 400)
+					}
+					fmt.Println(msg)
 					h.shutdown()
 					if reason == "ERROR" {
 						os.Exit(1)

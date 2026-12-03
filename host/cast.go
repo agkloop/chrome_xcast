@@ -385,9 +385,12 @@ func (c *castConn) join(ctx context.Context, appID string) (*receiverApp, error)
 	return c.appFrom(ctx, map[string]any{"type": "GET_STATUS"}, appID)
 }
 
-func (c *castConn) load(ctx context.Context, app *receiverApp, media map[string]any, at float64) (int64, error) {
+// load starts a stream at position at. A position of zero is normally left
+// to the TV; fromStart says it outright, for a stream that is still growing
+// and would otherwise be joined at its newest end.
+func (c *castConn) load(ctx context.Context, app *receiverApp, media map[string]any, at float64, fromStart bool) (int64, error) {
 	req := map[string]any{"type": "LOAD", "sessionId": app.sessionID, "media": media, "autoplay": true}
-	if at > 0 {
+	if at > 0 || fromStart {
 		req["currentTime"] = at
 	}
 	raw, err := c.request(ctx, nsMedia, app.transportID, req)

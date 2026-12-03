@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime/debug"
 	"sync"
@@ -107,6 +108,9 @@ func main() {
 			return
 		case "-selftest":
 			cliSelfTest()
+			return
+		case "-ffcheck":
+			cliFFCheck()
 			return
 		}
 	}
@@ -250,6 +254,21 @@ func cliSelfTest() {
 		if _, err := os.ReadDir(home); err == nil {
 			log.Fatal("selftest: sandbox is not confining the helper")
 		}
+	}
+	fmt.Println("ok")
+}
+
+// cliFFCheck is run by the installer inside the sandbox: can the converter it
+// found be started there?
+func cliFFCheck() {
+	bin := ffmpegPath()
+	if bin == "" {
+		log.Fatal("ffcheck: no ffmpeg")
+	}
+	cmd := exec.Command(bin, "-hide_banner", "-version")
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	if out, err := cmd.Output(); err != nil || !bytes.HasPrefix(out, []byte("ffmpeg version")) {
+		log.Fatalf("ffcheck: %s does not run here: %v", bin, err)
 	}
 	fmt.Println("ok")
 }
