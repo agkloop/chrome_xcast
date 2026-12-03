@@ -66,6 +66,7 @@ type converter struct {
 
 	cmd    *exec.Cmd
 	stderr bytes.Buffer
+	stdout limitedBuffer
 	done   chan struct{} // closed when ffmpeg is gone
 	once   sync.Once
 }
@@ -158,7 +159,11 @@ func convArgs(input, dir string, at float64, si *streamInfo) []string {
 		"-protocol_whitelist", "http,tcp",
 		"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"}
 	if at > 0 {
-		args = append(args, "-ss", strconv.FormatFloat(at, 'f', 3, 64))
+		// The picture is copied, so it can only begin at a key frame: the last
+		// one before at, seconds earlier. The sound must begin there too, not
+		// at the exact position ffmpeg would otherwise cut it to: a player
+		// that lines both up at their start would play them that far apart.
+		args = append(args, "-noaccurate_seek", "-ss", strconv.FormatFloat(at, 'f', 3, 64))
 	}
 	args = append(args, "-i", input,
 		"-map", "0:v:0?", "-map", "0:a:0", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
@@ -172,9 +177,42 @@ func convArgs(input, dir string, at float64, si *streamInfo) []string {
 		args = append(args, "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4")
 		seg = "s%05d.m4s"
 	}
-	return append(args, "-f", "hls", "-hls_time", convSegment, "-hls_init_time", "1",
+	args = append(args, "-f", "hls", "-hls_time", convSegment, "-hls_init_time", "1",
 		"-hls_playlist_type", "event", "-hls_flags", "independent_segments+temp_file",
 		"-hls_segment_filename", filepath.Join(dir, seg), filepath.Join(dir, convPlaylist))
+	if at > 0 && si != nil && si.VideoCodec != "" {
+		// A second, one-line output: the time of that key frame, relative to
+		// at, on standard output (see keyFrameStart).
+		args = append(args, "-map", "0:v:0", "-c:v", "copy", "-frames:v", "1", "-flush_packets", "1", "-f", "framecrc", "pipe:1")
+	}
+	return args
+}
+
+var (
+	crcBase  = regexp.MustCompile(`(?m)^#tb 0: (\d{1,9})/(\d{1,9})\s*$`)
+	crcFirst = regexp.MustCompile(`(?m)^0,\s*-?\d{1,18},\s*(-?\d{1,18}),`)
+)
+
+// keyFrameStart reads where a stream converted "from at" really begins: at
+// the key frame before it. out is ffmpeg's framecrc line for the first
+// picture, whose time counts from at (so it is zero or negative). Anything
+// unexpected means at itself.
+func keyFrameStart(out string, at float64) float64 {
+	tb, first := crcBase.FindStringSubmatch(out), crcFirst.FindStringSubmatch(out)
+	if tb == nil || first == nil {
+		return at
+	}
+	num, _ := strconv.ParseFloat(tb[1], 64)
+	den, _ := strconv.ParseFloat(tb[2], 64)
+	pts, _ := strconv.ParseFloat(first[1], 64)
+	if den <= 0 {
+		return at
+	}
+	// Key frames are seconds apart, a minute at the very most.
+	if back := pts * num / den; back <= 0 && back >= -60 && at+back >= 0 {
+		return at + back
+	}
+	return at
 }
 
 // startConverter starts ffmpeg on input from position at and waits until the
@@ -201,6 +239,8 @@ func startConverter(ctx context.Context, input string, at float64, si *streamInf
 	c.cmd.Env = []string{"PATH=/usr/bin:/bin"} // no proxies, no library overrides
 	c.cmd.Dir = c.dir
 	c.cmd.Stderr = &limitedBuffer{b: &c.stderr, max: 4096}
+	c.stdout = limitedBuffer{b: &bytes.Buffer{}, max: 1024}
+	c.cmd.Stdout = &c.stdout
 	if err := c.cmd.Start(); err != nil {
 		_ = os.RemoveAll(c.dir)
 		// An older sandbox profile (install.sh not run again) refuses it.
@@ -216,11 +256,13 @@ func startConverter(ctx context.Context, input string, at float64, si *streamInf
 	defer tick.Stop()
 	for {
 		if c.seconds() > 0 {
+			c.settleStart()
 			return c, nil
 		}
 		select {
 		case <-c.done:
 			if c.seconds() > 0 {
+				c.settleStart()
 				return c, nil // a very short file: already complete
 			}
 			// Without the address it read from: that is a relay token.
@@ -235,6 +277,22 @@ func startConverter(ctx context.Context, input string, at float64, si *streamInf
 			return nil, &codedErr{"CONVERT", "converting did not start in time"}
 		case <-tick.C:
 		}
+	}
+}
+
+// settleStart corrects where the stream begins, once ffmpeg has said at
+// which key frame it started. The line is written with the first picture,
+// long before the first segment is complete; a moment is allowed anyway.
+func (c *converter) settleStart() {
+	if c.start <= 0 {
+		return
+	}
+	for i := 0; i < 10; i++ {
+		if s := keyFrameStart(c.stdout.String(), c.start); s != c.start {
+			c.start = s
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -351,6 +409,12 @@ type limitedBuffer struct {
 	mu  sync.Mutex
 	b   *bytes.Buffer
 	max int
+}
+
+func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
