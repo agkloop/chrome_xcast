@@ -30,16 +30,16 @@ XCast finds the real video stream on the page and tells the TV to play it. The T
     <td align="center" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/img/popup-choose-dark.png">
-        <img src="docs/img/popup-choose-light.png" width="270" alt="Choose view: a TV picker, the video found on the page, and a Cast button">
+        <img src="docs/img/popup-choose-light.png" width="270" alt="Choose view: a TV picker, the videos found on the page listed by quality, type, codecs and sound, each with a copy-link button, the details of the picked video with the Sound line explained, and a Cast button">
       </picture>
-      <br><sub><b>Choose</b>: pick a TV and the video</sub>
+      <br><sub><b>Choose</b>: pick a TV and the video, see what it is</sub>
     </td>
     <td align="center" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/img/popup-playing-dark.png">
-        <img src="docs/img/popup-playing-light.png" width="270" alt="Now playing view: progress bar, transport buttons, volume, subtitle and audio pickers, and stats">
+        <img src="docs/img/popup-playing-light.png" width="270" alt="Now playing view: how the video travels from the site through this computer to the TV, progress bar, transport buttons, volume, the details of the cast with its converted sound explained, and stats">
       </picture>
-      <br><sub><b>Now playing</b>: a small remote</sub>
+      <br><sub><b>Now playing</b>: a remote, and what is being sent</sub>
     </td>
     <td align="center" valign="top">
       <picture>
