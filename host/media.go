@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -254,8 +255,10 @@ func statusErr(resp *http.Response) error {
 type mediaInfo struct {
 	kind, contentType string
 	live, fmp4        bool
-	corsOK            bool // a receiver could fetch this without our proxy
-	disguised         bool // HLS whose segments are named as something else (see disguisedHLS)
+	corsOK            bool   // a receiver could fetch this without our proxy
+	disguised         bool   // HLS whose segments are named as something else (see notMediaExt)
+	firstSeg          string // HLS: its first segment, which says what the playlists leave out
+	feed              string // HLS: the playlist a converter should read, if not the entry one
 	seeds             []seed
 	det               streamInfo // what the manifest says about itself, for the popup
 }
@@ -346,7 +349,14 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 		}
 		variant, fmp4, live := scanHLS(body, resp.Request.URL)
 		info.fmp4, info.live = fmp4, live
-		info.disguised = variant == nil && disguisedHLS(body, resp.Request.URL)
+		if variant == nil {
+			if seg := firstSegment(body, resp.Request.URL); seg != nil {
+				info.firstSeg = seg.String()
+				info.disguised = notMediaExt[strings.ToLower(path.Ext(seg.Path))]
+			}
+		} else {
+			info.feed = bestVariant(body, resp.Request.URL)
+		}
 		hlsDetails(body, &info.det)
 		if variant != nil || !live { // a live media playlist has to be fresh
 			info.keep(raw, resp, body, false, creds)
@@ -359,7 +369,7 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 			case err != nil:
 				info.corsOK = false
 			default:
-				info.fmp4, info.live, info.disguised = vi.fmp4, vi.live, vi.disguised
+				info.fmp4, info.live, info.disguised, info.firstSeg = vi.fmp4, vi.live, vi.disguised, vi.firstSeg
 				info.det.Duration = vi.det.Duration
 				info.corsOK = info.corsOK && vi.corsOK
 				info.seeds = append(info.seeds, vi.seeds...)
@@ -400,23 +410,121 @@ var notMediaExt = map[string]bool{
 	".woff": true, ".woff2": true, ".ttf": true, ".pdf": true,
 }
 
-// disguisedHLS reports a media playlist whose first segment is named as a
-// page, a picture or a script. Such a site serves it with a Content-Type to
-// match, which a TV's player gives up on: only the relay, which says what
-// the bytes are (sniffMedia), gets it played. Casting directly would fail
-// first and cost the viewer that wait.
-func disguisedHLS(body []byte, base *url.URL) (disguised bool) {
+// firstSegment is the first segment of a media playlist. When it is named
+// as a page, a picture or a font (notMediaExt), the site serves it with a
+// Content-Type to match, which a TV's player gives up on: only the relay,
+// which says what the bytes are (sniffMedia), gets it played. Casting
+// directly would fail first and cost the viewer that wait.
+func firstSegment(body []byte, base *url.URL) (seg *url.URL) {
 	eachLine(body, func(raw []byte) bool {
 		line := string(bytes.TrimSpace(raw))
 		if line == "" || strings.HasPrefix(line, "#") {
 			return true
 		}
-		if u := resolveHTTP(base, line); u != nil {
-			disguised = notMediaExt[strings.ToLower(path.Ext(u.Path))]
-		}
+		seg = resolveHTTP(base, line)
 		return false
 	})
-	return disguised
+	return seg
+}
+
+// bestVariant is the variant of a master playlist with the most bits, which
+// is what a converter should read: given the master it would take the first
+// one listed. "" when the sound is a rendition of its own, which only the
+// master ties to the picture.
+func bestVariant(body []byte, base *url.URL) string {
+	best, most, next, apart := "", int64(-1), int64(-1), false
+	eachLine(body, func(raw []byte) bool {
+		line := string(bytes.TrimSpace(raw))
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
+			next = 0
+			for _, m := range hlsAttr.FindAllStringSubmatch(line[len("#EXT-X-STREAM-INF:"):], 32) {
+				if m[1] == "BANDWIDTH" {
+					next, _ = strconv.ParseInt(m[2], 10, 64)
+				}
+			}
+		case strings.HasPrefix(line, "#EXT-X-MEDIA:"):
+			audio, uri := false, false
+			for _, m := range hlsAttr.FindAllStringSubmatch(line[len("#EXT-X-MEDIA:"):], 32) {
+				audio = audio || (m[1] == "TYPE" && m[2] == "AUDIO")
+				uri = uri || m[1] == "URI"
+			}
+			apart = apart || (audio && uri)
+		case line != "" && !strings.HasPrefix(line, "#"):
+			if u := resolveHTTP(base, line); u != nil && next > most {
+				best, most = u.String(), next
+			}
+			next = -1
+		}
+		return true
+	})
+	if apart {
+		return ""
+	}
+	return best
+}
+
+// tsChannels reads how many channels the AAC sound of a transport stream
+// has, from its beginning. ok is false when the stream could not be read.
+func (up *upstream) tsChannels(ctx context.Context, raw string, creds bool) (channels int, ok bool) {
+	resp, err := up.get(ctx, http.MethodGet, raw, http.Header{"Range": {fmt.Sprintf("bytes=0-%d", tsLook-1)}}, creds)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return 0, false
+	}
+	return tsAAC(resp.Body, tsLook), true
+}
+
+// tsLook is how far into a segment the sound is looked for: it comes right
+// after the first picture, which this covers at any bitrate worth casting.
+const tsLook = 512 << 10
+
+// tsAAC finds the first AAC frame (ADTS) in a transport stream and returns
+// its channel count: 0 if there is none within max bytes, or the frame does
+// not say (a layout of its own).
+func tsAAC(r io.Reader, max int) int {
+	br := bufio.NewReaderSize(r, 64<<10)
+	head, _ := br.Peek(sniffLen)
+	if sniffMedia(head) != "video/mp2t" {
+		return 0
+	}
+	_, _ = br.Discard(tsStart(head))
+	var pkt [188]byte
+	for n := 0; n < max; n += len(pkt) {
+		if _, err := io.ReadFull(br, pkt[:]); err != nil || pkt[0] != 0x47 {
+			return 0
+		}
+		if pkt[1]&0x40 == 0 {
+			continue // the middle of something
+		}
+		p := pkt[4:]
+		switch pkt[3] & 0x30 {
+		case 0x10:
+		case 0x30: // an adaptation field first
+			if int(p[0])+1 >= len(p) {
+				continue
+			}
+			p = p[int(p[0])+1:]
+		default:
+			continue
+		}
+		// A PES packet of a sound stream, and where its header ends.
+		if len(p) < 9 || p[0] != 0 || p[1] != 0 || p[2] != 1 || p[3]&0xe0 != 0xc0 {
+			continue
+		}
+		es := 9 + int(p[8])
+		if es+4 > len(p) {
+			continue
+		}
+		// ADTS: twelve set bits, then layer 0.
+		if a := p[es:]; a[0] == 0xff && a[1]&0xf6 == 0xf0 {
+			return aacChannels[int(a[2]&1)<<2|int(a[3]>>6)]
+		}
+	}
+	return 0
 }
 
 func resolveHTTP(base *url.URL, ref string) *url.URL {

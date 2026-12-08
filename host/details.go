@@ -332,6 +332,21 @@ func (h *host) describe(ctx context.Context, up *upstream, raw string, info *med
 			}
 			si = d
 		}
+		// A playlist rarely says how many channels the sound has, and never
+		// when sound and picture share a segment. The first segment does.
+		if info.kind == "hls" && !info.live && !info.fmp4 && info.firstSeg != "" && up != nil &&
+			si.Channels == 0 && (si.AudioCodec == "" || si.AudioCodec == "aac") {
+			dctx, cancel := context.WithTimeout(ctx, detailsWait)
+			n, ok := up.tsChannels(dctx, info.firstSeg, creds)
+			cancel()
+			if !ok {
+				si.FFmpeg = ffmpegPath() != ""
+				return si // not remembered either
+			}
+			if n > 0 {
+				si.AudioCodec, si.Channels = "aac", n
+			}
+		}
 		h.details.put(raw, si)
 	}
 	si.FFmpeg = ffmpegPath() != ""

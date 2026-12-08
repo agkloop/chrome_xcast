@@ -512,6 +512,9 @@ func (h *host) convert(ctx context.Context, plan *mediaPlan, at float64) error {
 	}
 	if plan.source == "" {
 		plan.source = plan.contentID
+		if plan.kind == "hls" && plan.feed != "" {
+			plan.source = p.listURL(plan.sess, plan.feed)
+		}
 	}
 	if plan.stream != nil && plan.stream.Duration > 0 && at > plan.stream.Duration-1 {
 		at = 0

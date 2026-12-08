@@ -455,6 +455,8 @@ func TestConverterAccess(t *testing.T) {
 		t.Fatal("this computer may read a session that does not convert")
 	}
 	p.allowFeed(s)
+	mpd, _ := url.Parse("https://site.example/v/a.mpd")
+	dashDir, _ := p.dirURL(s, mpd)
 	for _, c := range []struct {
 		who  string
 		from netip.Addr
@@ -467,6 +469,8 @@ func TestConverterAccess(t *testing.T) {
 		{"ffmpeg, the converted stream", self, conv, 403},
 		{"someone else, the source", other, src, 403},
 		{"someone else, the converted stream", other, conv, 403},
+		{"someone else, a playlist", other, p.listURL(s, "https://site.example/v/a.m3u8"), 403},
+		{"ffmpeg, a DASH directory", self, dashDir + "seg-1.m4s", 403},
 	} {
 		if got := ask(c.from, c.url); got != c.code {
 			t.Errorf("%s: %d, want %d", c.who, got, c.code)
