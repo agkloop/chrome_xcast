@@ -482,7 +482,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.RLock()
 	local := s.local
 	p.mu.RUnlock()
-	if feed := local.IsValid() && from == local && (parts[1] == "u" || parts[1] == "f"); !tv && !feed {
+	if feed := local.IsValid() && from == local && (parts[1] == "u" || parts[1] == "m" || parts[1] == "f"); !tv && !feed {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -903,6 +903,10 @@ func rewriteHLS(src []byte, base *url.URL, strict bool, file, list func(*url.URL
 		o.WriteString(t[last:])
 		return o.String()
 	}
+	segExt := ".ts"
+	if bytes.Contains(src, []byte("#EXT-X-MAP")) {
+		segExt = ".m4s"
+	}
 	first := true
 	eachLine(src, func(line []byte) bool {
 		if !first {
@@ -928,7 +932,14 @@ func rewriteHLS(src []byte, base *url.URL, strict bool, file, list func(*url.URL
 				if !master {
 					segments = append(segments, u.String())
 				}
-				b.WriteString(grant(u, master))
+				g := grant(u, master)
+				// A segment named as something else (seg-1.woff2) left the TV
+				// with no name to go by. It gets the name of what an HLS
+				// segment is: nothing else is listed here.
+				if !master && strings.HasSuffix(g, "/media") && notMediaExt[strings.ToLower(path.Ext(u.Path))] {
+					g += segExt
+				}
+				b.WriteString(g)
 			case bad && strict && netRef(ref):
 				failed = true
 			default:
@@ -962,12 +973,8 @@ func sniffMedia(head []byte) string {
 	if isDocument("", head) {
 		return "" // a page, whatever follows
 	}
-	// A transport stream is 188-byte packets. Three in a row, the first
-	// within the range a player looks through.
-	for i := 0; i+2*188+3 < len(head) && i < 2*188; i++ {
-		if tsPacket(head[i:]) && tsPacket(head[i+188:]) && tsPacket(head[i+2*188:]) {
-			return "video/mp2t"
-		}
+	if tsStart(head) >= 0 {
+		return "video/mp2t"
 	}
 	if len(head) >= 8 {
 		switch string(head[4:8]) {
@@ -976,6 +983,17 @@ func sniffMedia(head []byte) string {
 		}
 	}
 	return ""
+}
+
+// tsStart is where a transport stream begins in head, or -1. It is 188-byte
+// packets: three in a row, the first within the range a player looks through.
+func tsStart(head []byte) int {
+	for i := 0; i+2*188+3 < len(head) && i < 2*188; i++ {
+		if tsPacket(head[i:]) && tsPacket(head[i+188:]) && tsPacket(head[i+2*188:]) {
+			return i
+		}
+	}
+	return -1
 }
 
 // tsPacket reports the first four bytes of a transport-stream packet: the

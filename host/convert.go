@@ -153,11 +153,21 @@ func randomName() string {
 // convArgs is the whole command line. input is always an address of this
 // helper's relay.
 func convArgs(input, dir string, at float64, si *streamInfo) []string {
+	// The relay is plain HTTP on this computer. Nothing a file says can make
+	// ffmpeg open anything else. (crypto is how it reads an encrypted HLS
+	// segment, over the same HTTP.)
+	hls := si != nil && si.Kind == "hls"
+	allowed := "http,tcp"
+	if hls {
+		allowed += ",crypto"
+	}
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error",
-		// The relay is plain HTTP on this computer. Nothing a file says can
-		// make ffmpeg open anything else.
-		"-protocol_whitelist", "http,tcp",
+		"-protocol_whitelist", allowed,
 		"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"}
+	if hls {
+		// Said, not guessed: the relay's addresses have no ".m3u8" to go by.
+		args = append(args, "-f", "hls")
+	}
 	if at > 0 {
 		// The picture is copied, so it can only begin at a key frame: the last
 		// one before at, seconds earlier. The sound must begin there too, not
