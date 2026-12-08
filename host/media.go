@@ -220,6 +220,23 @@ func (up *upstream) get(ctx context.Context, method, raw string, hdr http.Header
 	return resp, nil
 }
 
+// start reads how a URL's body begins, or nothing if it cannot be had.
+func (up *upstream) start(ctx context.Context, raw string) []byte {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := up.get(ctx, http.MethodGet, raw, http.Header{"Range": {fmt.Sprintf("bytes=0-%d", sniffLen-1)}}, true)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return nil
+	}
+	head := make([]byte, sniffLen)
+	n, _ := io.ReadFull(resp.Body, head)
+	return head[:n]
+}
+
 func statusErr(resp *http.Response) error {
 	host := resp.Request.URL.Hostname()
 	switch c := resp.StatusCode; {
@@ -238,6 +255,7 @@ type mediaInfo struct {
 	kind, contentType string
 	live, fmp4        bool
 	corsOK            bool // a receiver could fetch this without our proxy
+	disguised         bool // HLS whose segments are named as something else (see disguisedHLS)
 	seeds             []seed
 	det               streamInfo // what the manifest says about itself, for the popup
 }
@@ -328,6 +346,7 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 		}
 		variant, fmp4, live := scanHLS(body, resp.Request.URL)
 		info.fmp4, info.live = fmp4, live
+		info.disguised = variant == nil && disguisedHLS(body, resp.Request.URL)
 		hlsDetails(body, &info.det)
 		if variant != nil || !live { // a live media playlist has to be fresh
 			info.keep(raw, resp, body, false, creds)
@@ -340,7 +359,7 @@ func (up *upstream) inspect(ctx context.Context, raw, ct string, creds bool, dep
 			case err != nil:
 				info.corsOK = false
 			default:
-				info.fmp4, info.live = vi.fmp4, vi.live
+				info.fmp4, info.live, info.disguised = vi.fmp4, vi.live, vi.disguised
 				info.det.Duration = vi.det.Duration
 				info.corsOK = info.corsOK && vi.corsOK
 				info.seeds = append(info.seeds, vi.seeds...)
@@ -372,6 +391,32 @@ func scanHLS(body []byte, base *url.URL) (variant *url.URL, fmp4, live bool) {
 		return true
 	})
 	return variant, fmp4, !master && !ended
+}
+
+// Names a segment of sound and picture never has by itself.
+var notMediaExt = map[string]bool{
+	".txt": true, ".html": true, ".htm": true, ".js": true, ".css": true, ".json": true, ".xml": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".ico": true, ".svg": true, ".bmp": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".pdf": true,
+}
+
+// disguisedHLS reports a media playlist whose first segment is named as a
+// page, a picture or a script. Such a site serves it with a Content-Type to
+// match, which a TV's player gives up on: only the relay, which says what
+// the bytes are (sniffMedia), gets it played. Casting directly would fail
+// first and cost the viewer that wait.
+func disguisedHLS(body []byte, base *url.URL) (disguised bool) {
+	eachLine(body, func(raw []byte) bool {
+		line := string(bytes.TrimSpace(raw))
+		if line == "" || strings.HasPrefix(line, "#") {
+			return true
+		}
+		if u := resolveHTTP(base, line); u != nil {
+			disguised = notMediaExt[strings.ToLower(path.Ext(u.Path))]
+		}
+		return false
+	})
+	return disguised
 }
 
 func resolveHTTP(base *url.URL, ref string) *url.URL {

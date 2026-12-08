@@ -650,7 +650,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, targ
 	}
 	var head []byte
 	if r.Method == http.MethodGet {
-		head, _ = body.Peek(512)
+		head, _ = body.Peek(sniffLen)
 	}
 	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	final := resp.Request.URL
@@ -673,7 +673,17 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, targ
 		})
 		return
 	}
-	if isDocument(mt, head) {
+	// What the bytes are, when the site calls them something else: see
+	// sniffMedia. A player that asks before it reads (HEAD) gets the same
+	// answer, from the start of the body.
+	is := ""
+	if !saysMedia(mt) && !manifest {
+		is = sniffMedia(head)
+		if is == "" && r.Method == http.MethodHead && resp.StatusCode == http.StatusOK {
+			is = sniffMedia(s.up.start(ctx, target))
+		}
+	}
+	if is == "" && isDocument(mt, head) {
 		if s.m != nil {
 			s.m.errors.Add(1)
 		}
@@ -682,6 +692,9 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, s *session, targ
 	}
 
 	copyHeaders(w.Header(), resp.Header)
+	if is != "" {
+		w.Header().Set("Content-Type", is)
+	}
 	w.WriteHeader(resp.StatusCode)
 	if r.Method == http.MethodHead {
 		return
@@ -928,6 +941,48 @@ func rewriteHLS(src []byte, base *url.URL, strict bool, file, list func(*url.URL
 		return nil, nil
 	}
 	return b.Bytes(), segments
+}
+
+// sniffLen is how much of a body is looked at to tell what it is.
+const sniffLen = 1024
+
+// saysMedia reports a Content-Type that already names sound or picture.
+func saysMedia(mt string) bool {
+	return strings.HasPrefix(mt, "video/") || strings.HasPrefix(mt, "audio/")
+}
+
+// sniffMedia names what a body is from how it begins: an MPEG transport
+// stream or an MP4 fragment, the two things HLS segments are made of. Some
+// sites serve those as "seg-1.txt" or "seg-1.html" with a Content-Type to
+// match, sometimes behind a few bytes of something else, so that nothing
+// but their own page plays them. A TV's player goes by the name and the
+// type: it gets no name it could go by from the relay, so it asks for the
+// type, and gives up on "text/plain". "" means the bytes do not say.
+func sniffMedia(head []byte) string {
+	if isDocument("", head) {
+		return "" // a page, whatever follows
+	}
+	// A transport stream is 188-byte packets. Three in a row, the first
+	// within the range a player looks through.
+	for i := 0; i+2*188+3 < len(head) && i < 2*188; i++ {
+		if tsPacket(head[i:]) && tsPacket(head[i+188:]) && tsPacket(head[i+2*188:]) {
+			return "video/mp2t"
+		}
+	}
+	if len(head) >= 8 {
+		switch string(head[4:8]) {
+		case "ftyp", "styp", "moof", "sidx":
+			return "video/mp4"
+		}
+	}
+	return ""
+}
+
+// tsPacket reports the first four bytes of a transport-stream packet: the
+// sync byte, no error flag, and a payload or an adaptation field (text that
+// happens to have a G every 188 bytes says neither).
+func tsPacket(b []byte) bool {
+	return b[0] == 0x47 && b[1]&0x80 == 0 && b[3]&0x30 != 0
 }
 
 // isDocument reports a response that is a page or data rather than media.

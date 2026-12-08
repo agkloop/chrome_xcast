@@ -667,7 +667,9 @@ func (h *host) route(ctx context.Context, devIP netip.Addr, up *upstream, u *url
 	}
 	if !forceProxy {
 		info, err := up.inspect(ctx, raw, m.ContentType, false, 0)
-		if err == nil && info.corsOK {
+		// Not a stream the TV's own player would give up on: that one goes
+		// through the relay at once, unless Direct was asked for.
+		if err == nil && info.corsOK && !info.disguised {
 			return &mediaPlan{mode: "direct", contentID: raw, mediaInfo: *info}, nil
 		}
 		if m.Mode == "direct" {

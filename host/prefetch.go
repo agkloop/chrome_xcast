@@ -223,11 +223,18 @@ func fetchSegment(ctx context.Context, s *session, target string) (http.Header, 
 	// the playlist rewritten. A playlist listed as a segment is never held as
 	// the site sent it.
 	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	head := body[:min(len(body), 512)]
-	if hls, dash := sniffManifest(mt, head, resp.Request.URL); hls || dash || isDocument(mt, head) {
+	head := body[:min(len(body), sniffLen)]
+	is := ""
+	if !saysMedia(mt) {
+		is = sniffMedia(head)
+	}
+	if hls, dash := sniffManifest(mt, head, resp.Request.URL); hls || dash || (is == "" && isDocument(mt, head)) {
 		return nil, nil
 	}
 	hdr := resp.Header.Clone()
+	if is != "" {
+		hdr.Set("Content-Type", is)
+	}
 	hdr.Del("Content-Length") // net/http sets the real one
 	return hdr, body
 }
